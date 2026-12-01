@@ -1,0 +1,10 @@
+description: |
+  A standard sender crossing the extreme domain-spray threshold receives the
+  observational label, the dedicated suspension label, and a reject verdict.
+
+labels_applied:
+  - SenderDID/domain_spray/1
+  - SenderDID/domain_spray_suspended/1
+
+verdicts:
+  - reject

@@ -1,0 +1,45 @@
+/* Public style variables. Keep shared values aligned with tailwind.css. */
+
+:root {
+	/* Canonical comail brand palette — mirrors
+	   web-frontend/src/assets/brand-colors.json and the Astro chrome
+	   tokens in web-frontend/src/styles/globals.css. The earlier
+	   oklch warm-paper palette is retired; we now ride sage paper. */
+	--brand-light-blue:   #3fa1c0;
+	--brand-dark-blue:    #02413c;
+	--brand-darkest-blue: #012102;
+	--brand-yellow:       #e1c240;
+	--brand-background:   #dfe0c0;
+
+	--bg:     var(--brand-background);
+	--ink:    var(--brand-darkest-blue);
+	--muted:  #5b6660;
+	--line:   #b9bd9a;
+	--accent:     var(--brand-light-blue);
+	--accent-ink: var(--brand-dark-blue);
+	--surface:    #f5f5e0;
+	--brand-blue:      var(--brand-light-blue);
+	--brand-blue-deep: var(--brand-dark-blue);
+
+	/* Status semantics — kept in lockstep with the Astro chrome tokens in
+	   web-frontend/src/styles/globals.css. Relay only
+	   uses the danger soft-fill pair today (.error-note); the saturated
+	   base tokens (--status-success/-warning/-danger) live in globals.css
+	   where the usage gauge consumes them. Add them here if a Relay
+	   surface ever needs a traffic-light fill. */
+	--status-danger-bg:     oklch(0.95 0.03 25);
+	--status-danger-border: oklch(0.85 0.06 25);
+
+	/* Typography stacks — mirrors @theme --font-*. */
+	--font-display: "Young Serif", "Iowan Old Style", "Palatino Linotype", Palatino, serif;
+	--font-body: "Atkinson Hyperlegible", "Charter", "Georgia", serif;
+
+	/* Type scale — mirrors @theme --text-t-*. */
+	--t-xs: 0.8125rem;
+	--t-s: 0.9375rem;
+	--t-m: 1.0625rem;
+	--t-l: 1.1875rem;
+	--t-xl: 1.375rem;
+	--t-2xl: 2rem;
+	--t-3xl: 3rem;
+}

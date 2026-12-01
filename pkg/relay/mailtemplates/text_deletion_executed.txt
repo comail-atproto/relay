@@ -1,0 +1,12 @@
+Hi,
+
+Your {{.Brand.Name}} account{{if .Data.Handle}} ({{.Data.Handle}}){{end}} has been permanently deleted.
+
+{{if .Data.ExportURL}}If you exported your data earlier, that download link remains valid for 30 more days: {{.Data.ExportURL}}
+
+{{end -}}
+Some data is retained in anonymized form for compliance and spam-prevention purposes. See our retention policy: {{.Data.RetentionURL}}
+
+You're welcome to re-enroll anytime with the same atproto identity. Your fresh start would begin warming from day 0.
+
+{{.Brand.Name}}

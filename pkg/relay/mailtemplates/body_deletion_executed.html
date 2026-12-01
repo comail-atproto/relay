@@ -1,0 +1,8 @@
+{{define "preheader"}}Your {{.Brand.Name}} account has been deleted.{{if .Data.ExportURL}} Your data export is available for 30 days.{{end}}{{end}}
+{{template "emailHead" .}}<h1 style="margin:0 0 16px;font-size:28px;line-height:1.2;color:{{.Brand.TextColor}};font-weight:700;font-family:'Young Serif','Iowan Old Style','Palatino Linotype',Palatino,serif;letter-spacing:-0.01em;">Your {{.Brand.Name}} account has been deleted</h1>
+<p style="margin:0 0 12px;">{{if .Data.Handle}}Hi {{.Data.Handle}}. {{end}}Your {{.Brand.Name}} account and all associated data have been permanently removed as requested.</p>
+{{if .Data.ExportURL}}<p style="margin:0 0 12px;">Your data export is still available for <strong>30 days</strong> via the link below. After that, we can't recover any of it.</p>
+{{template "cta" (dict "brand" .Brand "url" .Data.ExportURL "label" "Download my data")}}{{end}}
+<p style="margin:24px 0 0;font-size:14px;color:{{.Brand.MutedColor}};">Read about <a href="{{.Data.RetentionURL}}" style="color:{{.Brand.AccentColor}};">our retention policy</a> for what was kept (anonymized) vs. fully deleted.</p>
+<p style="margin:16px 0 0;font-size:14px;color:{{.Brand.MutedColor}};">Thanks for trying {{.Brand.Name}}. If we missed something or you have feedback, reply to this email.</p>
+{{template "emailFoot" .}}

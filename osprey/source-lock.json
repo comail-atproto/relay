@@ -1,0 +1,22 @@
+{
+  "validation_runtime": "ghcr.io/astral-sh/uv@sha256:58683a39536f1f4ed2e1dd79cf155edccfb47731aba8964bd0312aac942126cf",
+  "source_repository": "https://github.com/roostorg/osprey.git",
+  "source_revision": "caf1780340fd34da48b0a26aceecc85097a214c5",
+  "source_sha256": {
+    "pyproject.toml": "271b0f6531908d3968bb66fed2c29bcea1f6932089f3d41f8d3c047adc0e989c",
+    "uv.lock": "2f62c0a6319d8ec3553c12ceb82159524dbb9c13a78b600386de84c44e6ddc82",
+    "osprey_worker/pyproject.toml": "66f06a982a245a84dfad35af9d7165aef40b3bb43abc9c4a4c4273be8d418eb9",
+    "osprey_rpc/pyproject.toml": "3638d68b9f79e28854baf89ac9345a1f1e9b469b2128a3a49af99b2615e1fbf9",
+    "example_plugins/pyproject.toml": "e5dae6bc88ece17e14aa2e1cf8f42948fd9935a2ba2f22d82696937b782d06e8"
+  },
+  "source_patch": {
+    "repository": "https://github.com/comail-atproto/osprey-worker.git",
+    "revision": "813827cbd407017f0d12e29bde41184e81dc505a",
+    "path": "patches/kafka-python-2.3.3.patch",
+    "sha256": "3c8a4994bb88c9255dc5292c8905157b20ed902eebe24b06dae1a0abb8b819b3",
+    "patched_source_sha256": {
+      "pyproject.toml": "c3d93f55e453fdf5babec396d7d812158533f503342da68918400841859ff68d",
+      "uv.lock": "d43b3015f49974c934291207480ffc086173ef59ed1dc0cc8421d625ef3f1c21"
+    }
+  }
+}

@@ -1,0 +1,19 @@
+description: |
+  A delivery_result with bounce_rate=12 exercises the bounce_reputation.sml
+  chain: HardBounce fires (550), HighBounceRate fires (>=5), and
+  CriticalBounceRate fires (>=10). Expected labels:
+
+    - SenderDID/high_bouncer        (HighBounceRate → LabelAdd)
+    - SenderDID/auto_suspended      (CriticalBounceRate → LabelAdd)
+    - RecipientDomain/high_bounce_destination  (HardBounce → LabelAdd)
+
+  And a reject verdict from CriticalBounceRate so the next attempt
+  from this DID gets blocked at SMTP accept via the OspreyEnforcer.
+
+labels_applied:
+  - SenderDID/high_bouncer/1
+  - SenderDID/auto_suspended/1
+  - RecipientDomain/high_bounce_destination/1
+
+verdicts:
+  - reject

@@ -1,0 +1,17 @@
+{
+  "send_time": "2026-08-10T00:00:00.000000000Z",
+  "data": {
+    "action_id": 102,
+    "action_name": "relay_attempt",
+    "data": {
+      "event_type": "relay_attempt",
+      "sender_did": "did:plc:domainspraymissing",
+      "sender_domain": "legacy.example",
+      "recipient_domain": "recipient.example",
+      "recipient_count": 1,
+      "send_count": 100,
+      "member_age_days": 60,
+      "unique_recipient_domains_last_hour": 31
+    }
+  }
+}

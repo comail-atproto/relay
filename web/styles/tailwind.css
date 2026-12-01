@@ -1,0 +1,36 @@
+/* Relay public utility styles. Rebuild with scripts/build-tailwind.sh. */
+
+@import "tailwindcss" source(none);
+
+@theme {
+	--color-paper: #dfe0c0;            /* sage paper background */
+	--color-ink: #012102;              /* primary ink (darkest blue) */
+	--color-muted: #5b6660;            /* mid-tone for sage bg */
+	--color-line: #b9bd9a;             /* hairline for sage bg */
+	--color-accent: #3fa1c0;           /* cammie body — cyan-blue */
+	--color-accent-ink: #02413c;       /* cammie outline — dark teal */
+	--color-surface: #f5f5e0;          /* off-white surface */
+
+	--font-mono: "JetBrains Mono", "Menlo", "Consolas", monospace;
+
+	--text-t-xs: 0.8125rem;
+	--text-t-s: 0.9375rem;
+	--text-t-m: 1.0625rem;
+	--text-t-l: 1.1875rem;
+	--text-t-xl: 1.375rem;
+	--text-t-2xl: 2rem;
+	--text-t-3xl: 3rem;
+
+	--radius-stamp: 2px;
+}
+
+/* The committed bundle exports these tokens even when this owner has no
+ * matching font utility classes. Keep them explicit during regeneration. */
+@theme static {
+	--font-display: "Young Serif", "Iowan Old Style", "Palatino Linotype", Palatino, serif;
+	--font-body: "Atkinson Hyperlegible", "Charter", "Georgia", serif;
+}
+
+/* tokens.css carries the same palette under legacy variable names
+ * (`--bg`, `--ink`, …) used by public.css. */
+@import "./tokens.css";

@@ -1,0 +1,10 @@
+A new member enrolled and is waiting for your approval.
+
+DID:     {{.Data.DID}}
+Domain:  {{.Data.Domain}}
+Email:   {{if .Data.ContactEmail}}{{.Data.ContactEmail}}{{else}}(not provided){{end}}
+
+Review and approve at:
+  {{.Data.ReviewURL}}
+
+This notification was sent by the {{.Brand.RelayDomain}} relay to its configured operator forwarding address.

@@ -1,0 +1,7 @@
+{{define "preheader"}}Your domain {{.Data.Domain}} is approved and ready to send.{{end}}
+{{template "emailHead" .}}<h1 style="margin:0 0 16px;font-size:28px;line-height:1.2;color:{{.Brand.TextColor}};font-weight:700;font-family:'Young Serif','Iowan Old Style','Palatino Linotype',Palatino,serif;letter-spacing:-0.01em;">Welcome to {{.Brand.Name}}</h1>
+<p style="margin:0 0 12px;">Your domain <code style="background:{{.Brand.ChipColor}};color:{{.Brand.TextColor}};padding:2px 6px;font-size:14px;font-family:'Atkinson Hyperlegible','Charter','Georgia',serif;">{{.Data.Domain}}</code> is approved and ready to send.</p>
+<p style="margin:0 0 12px;">Your reputation is yours. We sign every message with DKIM keys tied to your domain, route through the cooperative relay, and never lock you in. If you ever want to leave, every record stays valid.</p>
+{{template "cta" (dict "brand" .Brand "url" .Brand.AccountURL "label" "Open my dashboard")}}
+<p style="margin:24px 0 0;font-size:14px;color:{{.Brand.MutedColor}};">Start with the <a href="{{.Brand.SendAPIURL}}" style="color:{{.Brand.AccentColor}};">send API</a> or hit the <a href="{{.Brand.AccountURL}}" style="color:{{.Brand.AccentColor}};">account dashboard</a> to grab your SMTP credentials.</p>
+{{template "emailFoot" .}}

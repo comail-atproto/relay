@@ -1,0 +1,10 @@
+description: |
+  An event without an account class fails closed and keeps the existing
+  extreme-velocity suspension and reject behavior.
+
+labels_applied:
+  - SenderDID/burst_established/1
+  - SenderDID/auto_suspended/1
+
+verdicts:
+  - reject

@@ -1,0 +1,11 @@
+A feedback loop complaint was received for a member's sending domain.
+
+Member:     {{.Data.MemberDID}}
+Domain:     {{.Data.SenderDomain}}
+Provider:   {{.Data.Provider}}
+Type:       {{.Data.FeedbackType}}
+Recipient:  {{.Data.RecipientDomain}}
+
+This means a recipient at {{.Data.Provider}} marked a message from {{.Data.SenderDomain}} as spam. Isolated complaints are normal — a pattern of complaints from the same member may indicate a deliverability or content problem worth investigating.
+
+This notification was sent by the {{.Brand.RelayDomain}} relay to its configured operator forwarding address.

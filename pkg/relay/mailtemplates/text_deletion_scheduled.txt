@@ -1,0 +1,12 @@
+Hi,
+
+You scheduled your {{.Brand.Name}} account ({{.Data.Handle}}) for deletion. Here's what happens next:
+
+- For the next 14 days, your account is paused. You can't send mail during this time.
+- On {{.Data.DeletionDate}}, your data will be permanently deleted.
+- If you change your mind, you can reactivate your account anytime before then: {{.Data.ReactivateURL}}
+- If you want a copy of your data before deletion, you can export it: {{.Data.ExportURL}}
+
+Reach out at {{.Brand.SupportEmail}} if anything's unclear.
+
+{{.Brand.Name}}

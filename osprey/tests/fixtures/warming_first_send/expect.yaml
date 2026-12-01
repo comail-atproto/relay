@@ -1,0 +1,15 @@
+description: |
+  A first send from a member aged 2 days must fire the WarmingPeriod rule
+  and apply the warming_period label to the SenderDID. No reject verdict,
+  no suspension — warming is observational, the relay enforces the cap.
+
+labels_applied:
+  - SenderDID/warming_period/1
+
+labels_forbidden:
+  - SenderDID/ramping_period/1
+  - SenderDID/auto_suspended/1
+  - SenderDID/extreme_bulk/1
+
+verdicts_forbidden:
+  - reject
