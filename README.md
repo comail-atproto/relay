@@ -1,16 +1,16 @@
 # Comail Relay
 
 Relay provides authenticated SMTP sending, a durable queue, sending controls,
-and account administration. Inbox and Habitat are separate private applications.
+and account administration.
 
 This repository contains reviewed source snapshots. `PUBLIC_SOURCE.json` records
-the private source revision and verified deployment used for each snapshot.
+the source revision and verified deployment used for each snapshot.
 Public commits have independent history. The Comail Tangled repository mirrors
 approved public commits and release tags.
 
 ## Build and test
 
-Use Go 1.26.11. Dependencies are pinned in `go.mod` and verified against `go.sum`; a build needs no private repository access.
+Use Go 1.26.11. Go checks the dependencies pinned in `go.mod` against `go.sum`.
 
 ```sh
 export GOTOOLCHAIN=go1.26.11
