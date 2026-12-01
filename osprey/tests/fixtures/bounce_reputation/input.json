@@ -1,0 +1,16 @@
+{
+  "send_time": "2026-04-19T00:00:00.000000000Z",
+  "data": {
+    "action_id": 3,
+    "action_name": "delivery_result",
+    "data": {
+      "event_type": "delivery_result",
+      "sender_did": "did:plc:bouncereputation1111",
+      "sender_domain": "bouncy.test",
+      "recipient_domain": "gmail.com",
+      "delivery_status": "bounced",
+      "smtp_code": 550,
+      "bounce_rate": 12
+    }
+  }
+}

@@ -1,0 +1,7 @@
+{{define "preheader"}}Your {{.Brand.Name}} account deletes on {{.Data.DeletionDate}}. Reactivate anytime before then.{{end}}
+{{template "emailHead" .}}<h1 style="margin:0 0 16px;font-size:28px;line-height:1.2;color:{{.Brand.TextColor}};font-weight:700;font-family:'Young Serif','Iowan Old Style','Palatino Linotype',Palatino,serif;letter-spacing:-0.01em;">Your {{.Brand.Name}} account is scheduled for deletion</h1>
+<p style="margin:0 0 12px;">Hi {{.Data.Handle}}. We received your account deletion request. Your account will be permanently deleted on <strong>{{.Data.DeletionDate}}</strong>.</p>
+<p style="margin:0 0 12px;background:#fff8e6;border-left:3px solid {{.Brand.WarningColor}};padding:12px 16px;font-size:15px;">You have until that date to change your mind. After deletion, your data is permanently removed. We can't recover it.</p>
+{{template "cta" (dict "brand" .Brand "url" .Data.ReactivateURL "label" "Reactivate my account")}}
+<p style="margin:24px 0 0;font-size:14px;color:{{.Brand.MutedColor}};">Want a copy of your data before it's gone? <a href="{{.Data.ExportURL}}" style="color:{{.Brand.AccentColor}};">Export it here</a>. The link stays valid for 30 days post-deletion.</p>
+{{template "emailFoot" .}}

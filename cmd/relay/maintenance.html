@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light" />
+    <meta name="robots" content="noindex" />
+    <title>Maintenance — comail</title>
+
+    <style>
+      {{.FontCSS}}
+      /* Brand tokens — mirror of web-frontend/src/styles/globals.css.
+         Inlined here so the maintenance page works while the static
+         dist tree is unreachable (the gate returns 503 for /_astro/*
+         along with every other path). Keep in sync with the canonical
+         brand colors at brand-colors.json. */
+      :root {
+        --brand-light-blue:   #3fa1c0;
+        --brand-dark-blue:    #02413c;
+        --brand-darkest-blue: #012102;
+        --brand-yellow:       #e1c240;
+        --brand-background:   #dfe0c0;
+        --bg:        var(--brand-background);
+        --ink:       var(--brand-darkest-blue);
+        --muted:     #5b6660;
+        --line:      #b9bd9a;
+        --accent:    var(--brand-light-blue);
+        --accent-ink: var(--brand-dark-blue);
+        --surface:   #f5f5e0;
+        --font-display: 'Young Serif', 'Iowan Old Style', 'Palatino Linotype', Palatino, serif;
+        --font-body:    'Atkinson Hyperlegible', 'Charter', 'Georgia', serif;
+        --t-xs:  0.8125rem;
+        --t-s:   0.9375rem;
+        --t-m:   1.0625rem;
+        --t-l:   1.1875rem;
+        --t-xl:  1.375rem;
+      }
+      @media (max-width: 600px) {
+        :root {
+          --t-m: 1rem;
+          --t-l: 1.0625rem;
+          --t-xl: 1.1875rem;
+        }
+      }
+      * { box-sizing: border-box; }
+      html, body {
+        margin: 0;
+        padding: 0;
+        background: var(--bg);
+        color: var(--ink);
+        font-family: var(--font-body);
+        font-size: var(--t-m);
+        line-height: 1.45;
+        -webkit-font-smoothing: antialiased;
+        -moz-osx-font-smoothing: grayscale;
+      }
+      html { min-height: 100%; }
+      body { min-height: 100vh; display: flex; flex-direction: column; }
+      a {
+        color: var(--ink);
+        text-decoration: underline;
+        text-decoration-color: var(--accent);
+        text-decoration-thickness: 1.5px;
+        text-underline-offset: 3px;
+      }
+      a:hover {
+        color: var(--accent-ink);
+        text-decoration-color: var(--accent-ink);
+      }
+      code {
+        font-family: 'JetBrains Mono', 'Menlo', 'Consolas', monospace;
+        font-size: 0.95em;
+        color: var(--ink);
+        background: var(--surface);
+        padding: 0 0.25em;
+        border: 1px solid var(--line);
+        border-radius: 2px;
+      }
+      .appnav {
+        display: flex;
+        align-items: center;
+        gap: 1.25rem;
+        flex-wrap: wrap;
+        margin: 0;
+        padding: 0.75rem 2.5rem 0.65rem;
+        border-bottom: 1px solid var(--line);
+        font-family: var(--font-body);
+        font-size: var(--t-s);
+      }
+      .appnav-brand {
+        display: flex;
+        align-items: center;
+        gap: 0.4rem;
+        text-decoration: none;
+      }
+      .appnav-brand-mascot {
+        height: 1.6rem;
+        width: auto;
+        flex: 0 0 auto;
+      }
+      .appnav-brand-name {
+        font-family: var(--font-display);
+        font-size: var(--t-l);
+        letter-spacing: -0.03em;
+        color: var(--ink);
+        line-height: 1;
+      }
+      .appnav-brand-drop {
+        color: var(--accent);
+      }
+      .page {
+        max-width: 680px;
+        width: 100%;
+        margin: 0 auto;
+        padding: 2.75rem 2.5rem 2.5rem;
+        flex: 1 0 auto;
+        display: flex;
+        flex-direction: column;
+      }
+      .error-figure { margin: 0; }
+      .mascot-cammie {
+        display: block;
+        max-width: 240px;
+        width: 100%;
+        height: auto;
+        margin: 0 0 1rem;
+        border-bottom: 2px solid var(--brand-dark-blue);
+        padding-bottom: 0.5rem;
+      }
+      .error-status {
+        font-family: var(--font-body);
+        font-size: var(--t-xs);
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.12em;
+        color: var(--muted);
+        margin: 0 0 0.5rem;
+      }
+      .masthead {
+        font-family: var(--font-display);
+        font-size: clamp(1.875rem, 6vw + 0.5rem, 3rem);
+        line-height: 1;
+        letter-spacing: -0.03em;
+        margin: 0 0 0.5rem;
+        color: var(--ink);
+        overflow-wrap: break-word;
+      }
+      .lede {
+        font-family: var(--font-body);
+        font-style: italic;
+        font-size: var(--t-l);
+        color: var(--muted);
+        line-height: 1.4;
+        margin: 0 0 1rem;
+        max-width: 32em;
+      }
+      .section {
+        margin-top: 1.75rem;
+        padding-top: 1rem;
+        border-top: 1px solid var(--line);
+      }
+      .section h2 {
+        font-family: var(--font-display);
+        font-size: var(--t-xl);
+        font-weight: 400;
+        letter-spacing: -0.01em;
+        margin: 0 0 0.35rem;
+      }
+      .section p { margin: 0.35rem 0 0.6rem; }
+      .bullets { margin: 0.5rem 0; padding-left: 1.2em; }
+      .bullets li { margin: 0.25rem 0; }
+      footer {
+        margin: auto auto 0;
+        max-width: 680px;
+        width: 100%;
+        padding: 0.75rem 2.5rem;
+        border-top: 1px solid var(--line);
+        font-size: var(--t-xs);
+        color: var(--muted);
+        line-height: 1.6;
+        min-height: 2.25rem;
+      }
+      footer a { color: var(--muted); text-decoration-color: var(--line); }
+      footer a:hover { color: var(--ink); text-decoration-color: var(--ink); }
+      .footer-tagline {
+        margin: 0 0 0.35rem;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: baseline;
+        gap: 0;
+      }
+      .footer-brand svg, .appnav-brand-name svg { width: 3.191em; height: 1em; vertical-align: middle; }
+      .footer-sep { margin: 0 0.4em; opacity: 0.5; }
+      .footer-nav {
+        display: flex;
+        flex-wrap: wrap;
+        column-gap: 0.15em;
+        row-gap: 0.15em;
+        margin: 0 0 0.35rem;
+      }
+      .footer-nav a:not(:last-child)::after {
+        content: " ·";
+        color: var(--muted);
+        opacity: 0.5;
+      }
+      .footer-meta {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: baseline;
+        gap: 0;
+        margin: 0;
+      }
+      .brand-credit { font-size: var(--t-xs); color: var(--muted); }
+      .brand-credit a {
+        color: var(--muted);
+        text-decoration: underline;
+        text-decoration-color: var(--brand-light-blue);
+        text-decoration-thickness: 1px;
+        text-underline-offset: 3px;
+      }
+      .brand-credit a:hover {
+        color: var(--brand-dark-blue);
+        text-decoration-color: var(--brand-dark-blue);
+      }
+      @media (max-width: 520px) {
+        .footer-desc-sep, .footer-desc { display: none; }
+      }
+    </style>
+  </head>
+  <body>
+    <header class="appnav appnav-brandonly" aria-label="comail brand">
+      <a href="/" class="appnav-brand" aria-label="comail home">
+        <img
+          src="data:image/webp;base64,{{.MascotBase64}}"
+          alt=""
+          class="appnav-brand-mascot"
+          width="710"
+          height="522"
+        />
+        <span class="appnav-brand-name">{{.Wordmark}}</span>
+      </a>
+    </header>
+    <main class="page">
+      <figure class="error-figure">
+        <img
+          class="mascot-cammie error-mascot"
+          src="data:image/webp;base64,{{.MascotBase64}}"
+          alt="Cammie, the comail mascot, holding a mailbox"
+          width="240"
+          height="176"
+        />
+      </figure>
+
+      <p class="error-status" aria-hidden="true">503 · maintenance</p>
+      <h1 class="masthead">We'll be right back</h1>
+      <p class="lede">
+        comail is briefly offline for planned maintenance. Mail you've
+        already submitted is queued — nothing was lost. The site
+        returns automatically when the work is finished.
+      </p>
+
+      <section class="section">
+        <h2>What's happening</h2>
+        <p>
+          The relay is being upgraded or migrated. SMTP submissions
+          on <code>smtp.atmos.email</code> continue to accept queued
+          mail; the public site, signup, and account dashboards are
+          paused until the change completes.
+        </p>
+        <p>
+          Need to reach a human? Email
+          <a href="mailto:postmaster@atmos.email">postmaster@atmos.email</a>
+          or watch the operator status feed at
+          <a href="https://status.atmos.email">status.atmos.email</a>.
+        </p>
+      </section>
+    </main>
+    <footer>
+      <p class="footer-tagline">
+        <span class="footer-brand">{{.Wordmark}}</span>
+        <span class="footer-sep" aria-hidden="true">·</span>
+        <span>Atmosphere Mail LLC</span>
+        <span class="footer-sep footer-desc-sep" aria-hidden="true">·</span>
+        <span class="footer-desc">cooperative email for atproto</span>
+      </p>
+      <nav class="footer-nav" aria-label="footer">
+        <a href="/terms">Terms</a>
+        <a href="/privacy">Privacy</a>
+        <a href="/aup">Acceptable use</a>
+        <a href="https://docs.comail.at/docs">Docs</a>
+        <a href="/faq">FAQ</a>
+        <a href="/about">About</a>
+        <a href="https://status.atmos.email">Status</a>
+      </nav>
+      <div class="footer-meta">
+        <span class="brand-credit">
+          Follow us <a href="https://bsky.app/profile/comail.at" rel="noopener" target="_blank">@comail.at</a>
+        </span>
+      </div>
+    </footer>
+  </body>
+</html>

@@ -1,0 +1,119 @@
+{
+  "lexicon": 1,
+  "id": "email.atmos.sendMessage",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Submit an email for delivery through the comail relay on behalf of a cooperative member. Authenticated with an atproto inter-service auth JWT (aud = the relay's service DID, lxm = email.atmos.sendMessage). The verified issuer DID must hold an active app grant for the From-address domain; the send executes as the granting member under their rate limits, warming tier, and reputation policy. The input mirrors the relay's /v1/send request shape.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["from", "to", "subject"],
+          "properties": {
+            "from": {
+              "type": "string",
+              "description": "A single sender email address with an optional per-message display name, such as Your Name <you@example.com>. Unicode names are MIME-encoded in the From header. Only the parsed address selects the app grant, member DKIM keys, and envelope handling; the encoded From header must fit the 998-byte line limit.",
+              "minLength": 3,
+              "maxLength": 998
+            },
+            "to": {
+              "type": "array",
+              "description": "Recipient email addresses, maximum 50 per request. The relay also accepts a bare string for a single recipient, matching /v1/send.",
+              "minLength": 1,
+              "maxLength": 50,
+              "items": {
+                "type": "string",
+                "description": "A recipient email address.",
+                "minLength": 3,
+                "maxLength": 254
+              }
+            },
+            "subject": {
+              "type": "string",
+              "description": "Message subject. Must not contain newlines.",
+              "minLength": 1,
+              "maxLength": 998
+            },
+            "text": {
+              "type": "string",
+              "description": "Plain-text body. At least one of text or html is required."
+            },
+            "html": {
+              "type": "string",
+              "description": "HTML body. At least one of text or html is required."
+            },
+            "replyTo": {
+              "type": "string",
+              "description": "Optional Reply-To address. Must not contain newlines.",
+              "maxLength": 254
+            },
+            "category": {
+              "type": "string",
+              "description": "Optional message category (e.g. transactional, broadcast). Tagged bulk mail gets List-Unsubscribe headers and suppression-list enforcement."
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["accepted"],
+          "properties": {
+            "accepted": {
+              "type": "array",
+              "description": "Recipients accepted for delivery, in input order.",
+              "items": { "type": "ref", "ref": "#recipientResult" }
+            },
+            "rejected": {
+              "type": "array",
+              "description": "Recipients rejected with a per-recipient error.",
+              "items": { "type": "ref", "ref": "#recipientResult" }
+            }
+          }
+        }
+      },
+      "errors": [
+        { "name": "AuthRequired", "description": "No Authorization: Bearer service-auth JWT was presented." },
+        { "name": "BadJwtAlg", "description": "The token is malformed or uses an unsupported algorithm (ES256K and ES256 are accepted)." },
+        { "name": "ExpiredToken", "description": "The token's exp/iat time claims are missing, invalid, or out of range." },
+        { "name": "WrongAudience", "description": "The token's aud does not match this relay's service DID." },
+        { "name": "WrongLxm", "description": "The token's lxm is not email.atmos.sendMessage." },
+        { "name": "ReplayedToken", "description": "The token's jti has already been used." },
+        { "name": "UnresolvableIssuer", "description": "The issuer DID could not be resolved to a signing key." },
+        { "name": "BadSignature", "description": "The token signature does not verify against the issuer's atproto signing key." },
+        { "name": "GrantRequired", "description": "The verified issuer DID holds no active app grant for the From-address domain." },
+        { "name": "AccountSuspended", "description": "The granting member's account is suspended." },
+        { "name": "AccountPending", "description": "The granting member's account is pending approval." },
+        { "name": "AccountUnavailable", "description": "The granting member's account cannot send right now." },
+        { "name": "InvalidRequest", "description": "The request body failed validation (same rules as /v1/send)." },
+        { "name": "NotConfigured", "description": "This relay has no service DID configured; service-auth send is disabled." },
+        { "name": "RATE_LIMITED", "description": "The granting member's hourly or daily send limit is exhausted (pass-through from the send pipeline)." },
+        { "name": "QUEUE_FULL", "description": "The delivery queue is at capacity; retry later (pass-through from the send pipeline)." },
+        { "name": "LABEL_DENIED", "description": "The granting member lacks the required cooperative labels (pass-through from the send pipeline)." },
+        { "name": "SUSPENDED", "description": "The granting member was suspended by the safety system at send time (pass-through from the send pipeline)." },
+        { "name": "TEMPORARILY_UNAVAILABLE", "description": "A safety dependency is unreachable; retry later (pass-through from the send pipeline)." }
+      ]
+    },
+    "recipientResult": {
+      "type": "object",
+      "description": "Per-recipient outcome of a send request.",
+      "required": ["recipient"],
+      "properties": {
+        "recipient": {
+          "type": "string",
+          "description": "The recipient email address this result applies to."
+        },
+        "messageId": {
+          "type": "integer",
+          "description": "Relay-assigned message ID for an accepted recipient."
+        },
+        "error": {
+          "type": "string",
+          "description": "Human-readable failure reason for a rejected recipient."
+        }
+      }
+    }
+  }
+}

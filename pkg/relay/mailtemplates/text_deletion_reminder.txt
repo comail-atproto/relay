@@ -1,0 +1,8 @@
+Hi,
+
+This is a reminder that your {{.Brand.Name}} account{{if .Data.Handle}} ({{.Data.Handle}}){{end}} is scheduled for deletion in 7 days, on {{.Data.DeletionDate}}.
+
+Reactivate: {{.Data.ReactivateURL}}
+Export your data: {{.Data.ExportURL}}
+
+{{.Brand.Name}}

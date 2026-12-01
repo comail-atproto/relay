@@ -1,0 +1,13 @@
+description: |
+  An operator-approved enterprise sender at the static extreme-velocity
+  threshold remains available. The relay's configured member limit is the
+  throughput ceiling, while the established-burst label preserves visibility.
+
+labels_applied:
+  - SenderDID/burst_established/1
+
+labels_forbidden:
+  - SenderDID/auto_suspended/1
+
+verdicts_forbidden:
+  - reject

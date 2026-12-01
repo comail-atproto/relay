@@ -1,0 +1,15 @@
+{
+  "send_time": "2026-04-19T00:00:00.000000000Z",
+  "data": {
+    "action_id": 1,
+    "action_name": "relay_attempt",
+    "data": {
+      "event_type": "relay_attempt",
+      "sender_did": "did:plc:warmingtest1111111111",
+      "sender_domain": "warming.test",
+      "recipient_count": 1,
+      "send_count": 1,
+      "member_age_days": 2
+    }
+  }
+}

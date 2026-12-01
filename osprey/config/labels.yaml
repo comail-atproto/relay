@@ -1,0 +1,165 @@
+# Osprey label definitions for comail relay
+#
+# Labels track sender reputation state. They persist across events
+# and can be queried in rules via HasLabel().
+
+# Sender reputation labels (applied to sender_did entities)
+labels:
+  high_bouncer:
+    valid_for: [SenderDID]
+    connotation: negative
+    description: "Bounce rate above warning threshold (>5%)"
+
+  auto_suspended:
+    valid_for: [SenderDID]
+    connotation: negative
+    description: "Auto-suspended due to high bounce rate (>10%)"
+
+  warming_period:
+    valid_for: [SenderDID]
+    connotation: neutral
+    description: "New member in warming period (<7 days)"
+
+  ramping_period:
+    valid_for: [SenderDID]
+    connotation: neutral
+    description: "Member in ramping period (8-14 days): reduced caps continue until fully warmed"
+
+  rate_limited:
+    valid_for: [SenderDID]
+    connotation: negative
+    description: "Hit rate limits in current window"
+
+  trusted_sender:
+    valid_for: [SenderDID]
+    connotation: positive
+    description: "Established sender with good reputation (100+ sends, low bounce)"
+
+  bulk_sender:
+    valid_for: [SenderDID]
+    connotation: neutral
+    description: "Sends to many recipients per message (>5)"
+
+  # Domain reputation labels (applied to sender_domain entities)
+  domain_flagged:
+    valid_for: [SenderDomain]
+    connotation: negative
+    description: "Domain associated with suspicious sending patterns"
+
+  # Recipient domain labels (applied to recipient_domain entities)
+  high_bounce_destination:
+    valid_for: [RecipientDomain]
+    connotation: negative
+    description: "Destination domain with high bounce rates across senders"
+
+  rejected_our_mail:
+    valid_for: [RecipientDomain]
+    connotation: negative
+    description: "Destination domain that recently hard-bounced a message (Gmail specifically)"
+
+  # Velocity / burst labels (applied to sender_did entities)
+  new_member_suspicious:
+    valid_for: [SenderDID]
+    connotation: negative
+    description: "Brand-new member (<1 day) hit high velocity threshold — possible signup abuse"
+
+  burst_warming:
+    valid_for: [SenderDID]
+    connotation: negative
+    description: "Warming-period member burst > 50 sends/hr — outside expected new-sender pattern"
+
+  burst_established:
+    valid_for: [SenderDID]
+    connotation: neutral
+    description: "Established member sustained burst > 200 sends/hr — legitimate campaign or compromised account"
+
+  extreme_bulk:
+    valid_for: [SenderDID]
+    connotation: negative
+    description: "Message sent to more than 50 recipients in a single batch — list-blasting pattern"
+
+  warming_bulk_mismatch:
+    valid_for: [SenderDID]
+    connotation: negative
+    description: "Warming-period member sending to >2 recipients at once — atypical for new transactional sender"
+
+  # Gmail / ISP-specific reputation labels
+  gmail_hard_bounce:
+    valid_for: [SenderDID]
+    connotation: negative
+    description: "Recent hard bounce from gmail.com — impacts ~70% of deliverable mail"
+
+  gmail_delivered:
+    valid_for: [SenderDID]
+    connotation: positive
+    description: "Successful delivery to gmail.com — positive reputation signal"
+
+  # Reputation lifecycle labels
+  first_success:
+    valid_for: [SenderDID]
+    connotation: positive
+    description: "Member's first successful end-to-end delivery — infrastructure verified working"
+
+  highly_trusted:
+    valid_for: [SenderDID]
+    connotation: positive
+    description: "1000+ clean sends with zero 24h bounces — eligible for relaxed rate limits"
+
+  bounce_burst:
+    valid_for: [SenderDID]
+    connotation: negative
+    description: ">= 10 hard bounces in last 24h — list hygiene or reputation problem"
+
+  # Security / probing labels
+  probing_activity:
+    valid_for: [SenderDID]
+    connotation: negative
+    description: "Rejected for missing labeler labels — may indicate probing behavior"
+
+  suspended_retry:
+    valid_for: [SenderDID]
+    connotation: negative
+    description: "Session attempted while suspended — repeated probing of a known-blocked account"
+
+  # Sub-hour velocity labels
+  subminute_burst:
+    valid_for: [SenderDID]
+    connotation: negative
+    description: ">= 20 sends in a single 60s window — potential automation abuse or compromise"
+
+  # Recipient-diversity labels
+  domain_spray:
+    valid_for: [SenderDID]
+    connotation: negative
+    description: "> 10 unique recipient domains in last hour — list-blasting pattern"
+
+  domain_spray_suspended:
+    valid_for: [SenderDID]
+    connotation: negative
+    description: "> 30 unique recipient domains in last hour — standard sender temporarily blocked"
+
+  # FBL / ARF complaint labels
+  complaint_received:
+    valid_for: [SenderDID]
+    connotation: negative
+    description: "ARF abuse/fraud complaint received from a mailbox provider FBL"
+
+  not_spam_rescue:
+    valid_for: [SenderDID]
+    connotation: positive
+    description: "Recipient explicitly rescued message from spam via provider FBL"
+
+  complaints_from_domain:
+    valid_for: [RecipientDomain]
+    connotation: neutral
+    description: "Destination domain reported a complaint in the last 7 days"
+
+  content_spray:
+    valid_for: [SenderDID]
+    connotation: negative
+    description: "Same message body sent to 15+ unique recipients in last hour — observational, no verdict"
+
+  content_spray_extreme:
+    valid_for: [SenderDID]
+    connotation: negative
+    description: "Same message body sent to 50+ unique recipients in last hour — hard reject"

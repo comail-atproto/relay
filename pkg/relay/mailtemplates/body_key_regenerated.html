@@ -1,0 +1,7 @@
+{{define "preheader"}}The API key for {{.Data.Domain}} was regenerated.{{end}}
+{{template "emailHead" .}}<h1 style="margin:0 0 16px;font-size:28px;line-height:1.2;color:{{.Brand.TextColor}};font-weight:700;font-family:'Young Serif','Iowan Old Style','Palatino Linotype',Palatino,serif;letter-spacing:-0.01em;">Your API key was regenerated</h1>
+<p style="margin:0 0 12px;">The SMTP API key for <code style="background:{{.Brand.ChipColor}};color:{{.Brand.TextColor}};padding:2px 6px;font-size:14px;font-family:'Atkinson Hyperlegible','Charter','Georgia',serif;">{{.Data.Domain}}</code> was just rotated.</p>
+<p style="margin:0 0 12px;">If you triggered this yourself, the new key is already in your dashboard. Update any scripts or services that send via this domain.</p>
+<p style="margin:0 0 12px;background:#fff8e6;border-left:3px solid {{.Brand.WarningColor}};padding:12px 16px;font-size:15px;"><strong>Didn't do this?</strong> Reply to this email immediately and we'll lock the account while we investigate.</p>
+{{template "cta" (dict "brand" .Brand "url" .Brand.AccountURL "label" "View dashboard")}}
+{{template "emailFoot" .}}

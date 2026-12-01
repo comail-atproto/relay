@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Unsubscribed — {{.Brand.Name}}</title>
+<style>body{font-family:system-ui,sans-serif;max-width:34rem;margin:4rem auto;padding:0 1rem;line-height:1.5;overflow-wrap:anywhere;background:{{.Brand.PageColor}};color:{{.Brand.TextColor}}}a{color:{{.Brand.HeaderColor}}}main{margin-top:2rem;padding:1.5rem;background:{{.Brand.CardColor}};border:1px solid {{.Brand.DividerColor}}}h1{margin-top:0}</style>
+</head>
+<body>
+<header><a href="{{.Brand.HomeURL}}" aria-label="{{.Brand.Name}} home">{{.Brand.Name}}</a></header>
+<main>
+<h1>You've been unsubscribed.</h1>
+<p>Future mail to <strong>{{.Recipient}}</strong> from this sender will be blocked at the {{.Brand.Name}} relay.</p>
+<p><small>If this was a mistake, contact the sender directly.</small></p>
+</main>
+</body>
+</html>

@@ -1,0 +1,23 @@
+{
+  "send_time": "2026-08-29T17:30:00.000000000Z",
+  "data": {
+    "action_id": 107,
+    "action_name": "relay_attempt",
+    "data": {
+      "event_type": "relay_attempt",
+      "sender_did": "did:plc:velocitystandard",
+      "sender_domain": "standard.example",
+      "recipient_domain": "recipient.example",
+      "recipient_count": 1,
+      "send_count": 5000,
+      "member_age_days": 60,
+      "sends_last_minute": 1,
+      "sends_last_5_minutes": 5,
+      "sends_last_hour": 500,
+      "hard_bounces_last_24h": 0,
+      "unique_recipient_domains_last_hour": 1,
+      "same_content_recipients_last_hour": 1,
+      "account_class": "standard"
+    }
+  }
+}

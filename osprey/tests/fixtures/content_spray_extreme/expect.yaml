@@ -1,0 +1,23 @@
+description: |
+  A relay_attempt where same_content_recipients_last_hour = 75 fires
+  ExtremeContentSpray (#196). The rule applies the content_spray_extreme
+  label and issues a reject verdict so the relay returns 550 at SMTP
+  close. Also fires the moderate ContentSpray rule (15+ threshold) since
+  75 ≥ 15 — both labels are applied and the reject from the extreme
+  rule wins.
+
+  Uses recipient_count=1 to avoid triggering bulk_extreme/warming-bulk
+  rules that would muddy the label assertion. Uses member_age_days=60
+  to stay out of warming-tier rules.
+
+labels_applied:
+  - SenderDID/content_spray/1
+  - SenderDID/content_spray_extreme/1
+
+verdicts:
+  - reject
+
+labels_forbidden:
+  - SenderDID/shadow:content_spray/1
+  - SenderDID/shadow:content_spray_extreme/1
+  - SenderDID/extreme_bulk/1

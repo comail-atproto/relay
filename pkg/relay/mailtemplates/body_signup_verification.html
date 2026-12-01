@@ -1,0 +1,6 @@
+{{define "preheader"}}Confirm your email to finish setting up your {{.Brand.Name}} account.{{end}}
+{{template "emailHead" .}}<h1 style="margin:0 0 16px;font-size:28px;line-height:1.2;color:{{.Brand.TextColor}};font-weight:700;font-family:'Young Serif','Iowan Old Style','Palatino Linotype',Palatino,serif;letter-spacing:-0.01em;">Verify your {{.Brand.Name}} account</h1>
+<p style="margin:0 0 12px;">Click the button below to confirm your email and finish setting up your {{.Brand.Name}} account.</p>
+{{template "cta" (dict "brand" .Brand "url" .Data.VerifyURL "label" "Verify my email")}}
+<p style="margin:24px 0 0;font-size:14px;color:{{.Brand.MutedColor}};">If you didn't sign up for {{.Brand.Name}}, you can safely ignore this email. Your address will never be used.</p>
+{{template "emailFoot" .}}

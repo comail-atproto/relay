@@ -1,0 +1,18 @@
+description: |
+  A relay_attempt where same_content_recipients_last_hour = 20 fires
+  ContentSpray (#196) but NOT ExtremeContentSpray. Applies the
+  observational content_spray label with no reject verdict — the
+  moderate threshold is for reputation tracking, not active rejection.
+
+  Uses recipient_count=1 + member_age_days=60 so unrelated bulk and
+  warming rules stay quiet.
+
+labels_applied:
+  - SenderDID/content_spray/1
+
+verdicts: []
+
+labels_forbidden:
+  - SenderDID/content_spray_extreme/1
+  - SenderDID/shadow:content_spray/1
+  - SenderDID/extreme_bulk/1

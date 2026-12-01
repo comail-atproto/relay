@@ -1,0 +1,51 @@
+{{define "emailHead"}}<!DOCTYPE html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light only">
+<meta name="supported-color-schemes" content="light">
+<title>{{.Brand.Name}}</title>
+<!--
+  Google Fonts for the email — best-effort. Apple Mail / iOS Mail load
+  these and render the exact branded typography matching comail.at.
+  Gmail and Outlook strip the link entirely and fall through to the
+  per-style font-family fallback chain.
+-->
+<link href="https://fonts.googleapis.com/css2?family=Young+Serif&family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400;1,700&display=swap" rel="stylesheet">
+</head>
+<body style="margin:0;padding:0;background:{{.Brand.PageColor}};color:{{.Brand.TextColor}};font-family:'Atkinson Hyperlegible','Charter','Georgia',serif;">
+{{/* preheader: hidden preview line; each body defines "preheader". Contextually escaped. */}}
+<div style="display:none;max-height:0;overflow:hidden;mso-hide:all;color:{{.Brand.PageColor}};">{{template "preheader" .}}</div>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:{{.Brand.PageColor}};">
+<tr><td align="center" style="padding:32px 16px;">
+<table role="presentation" width="560" cellpadding="0" cellspacing="0" border="0" style="max-width:560px;width:100%;background:{{.Brand.CardColor}};">
+<!-- header: logo + wordmark on the brand card -->
+<tr><td style="background:{{.Brand.CardColor}};padding:24px 28px 20px;border-bottom:1px solid {{.Brand.DividerColor}};">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+<tr>
+<td style="vertical-align:middle;width:96px;padding-right:18px;"><img src="{{.Brand.LogoURL}}" alt="{{.Brand.LogoAlt}}" width="80" height="59" style="display:block;border:0;outline:none;text-decoration:none;-ms-interpolation-mode:bicubic;"></td>
+<td style="vertical-align:middle;color:{{.Brand.TextColor}};font-size:30px;font-weight:700;letter-spacing:-0.02em;font-family:'Young Serif','Iowan Old Style','Palatino Linotype',Palatino,serif;">{{.Brand.Name}}</td>
+</tr></table>
+</td></tr>
+<!-- body slot -->
+<tr><td style="padding:32px 28px;color:{{.Brand.TextColor}};font-size:16px;line-height:1.55;font-family:'Atkinson Hyperlegible','Charter','Georgia',serif;">
+{{end}}
+{{define "emailFoot"}}
+</td></tr>
+<!-- footer -->
+<tr><td style="padding:20px 28px 28px;border-top:1px solid {{.Brand.DividerColor}};color:{{.Brand.MutedColor}};font-size:13px;line-height:1.5;font-family:'Atkinson Hyperlegible','Charter','Georgia',serif;">
+Questions? Reply to this email.
+<br><br>
+<a href="{{.Brand.HomeURL}}" style="color:{{.Brand.HeaderColor}};text-decoration:none;font-weight:600;">{{.Brand.HomeLabel}}</a>
+&nbsp;·&nbsp;
+<a href="{{.Brand.DocsURL}}" style="color:{{.Brand.MutedColor}};text-decoration:none;">docs</a>
+</td></tr>
+</table>
+</td></tr></table>
+</body></html>
+{{end}}
+{{define "cta"}}<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:28px 0;">
+<tr><td style="background:{{.brand.HeaderColor}};box-shadow:0 2px 4px rgba(1,33,2,0.12);">
+<a href="{{.url}}" style="display:inline-block;padding:14px 28px;color:#ffffff;font-size:15px;font-weight:700;text-decoration:none;letter-spacing:0.02em;font-family:'Atkinson Hyperlegible','Charter','Georgia',serif;">{{.label}}</a>
+</td></tr></table>
+{{end}}

@@ -1,0 +1,13 @@
+description: |
+  An operator-approved enterprise sender still receives the observational
+  domain-spray label, but the narrow extreme-spray suspension and reject do
+  not fire.
+
+labels_applied:
+  - SenderDID/domain_spray/1
+
+labels_forbidden:
+  - SenderDID/domain_spray_suspended/1
+
+verdicts_forbidden:
+  - reject

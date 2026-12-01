@@ -1,0 +1,9 @@
+Please verify the contact email address for your {{.Brand.Name}} domain {{.Data.Domain}}.
+
+Click the link below to confirm this is your email:
+
+  {{.Data.VerifyURL}}
+
+This link expires in 24 hours. If you did not enroll this domain with {{.Brand.Name}}, you can safely ignore this message.
+
+{{.Brand.Name}}

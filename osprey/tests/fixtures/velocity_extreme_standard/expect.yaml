@@ -1,0 +1,10 @@
+description: |
+  A standard sender at the extreme-velocity threshold keeps the existing
+  suspension and reject behavior.
+
+labels_applied:
+  - SenderDID/burst_established/1
+  - SenderDID/auto_suspended/1
+
+verdicts:
+  - reject

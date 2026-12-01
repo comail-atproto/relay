@@ -1,0 +1,16 @@
+{
+  "send_time": "2026-05-02T05:00:00.000000000Z",
+  "data": {
+    "action_id": 1,
+    "action_name": "relay_attempt",
+    "data": {
+      "event_type": "relay_attempt",
+      "sender_did": "did:plc:contentspray222222aa",
+      "sender_domain": "moderate.test",
+      "recipient_count": 1,
+      "send_count": 30,
+      "member_age_days": 60,
+      "same_content_recipients_last_hour": 20
+    }
+  }
+}

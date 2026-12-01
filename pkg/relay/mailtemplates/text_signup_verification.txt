@@ -1,0 +1,9 @@
+You signed up for a {{.Brand.Name}} account with this email. Click the link below to verify so we can reach you for postmaster updates.
+
+  {{.Data.VerifyURL}}
+
+If you didn't sign up, you can ignore this email.
+
+The link expires in 72 hours.
+
+{{.Brand.Name}}

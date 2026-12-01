@@ -1,0 +1,18 @@
+description: |
+  A single relay_attempt with 250 recipients fires ExtremeBulkMessage —
+  the rule in bulk_extreme.sml that catches list-blasting. Applies the
+  extreme_bulk label and issues a reject verdict so the relay returns
+  550 at SMTP close.
+
+  Uses a warmed member (60 days) so WarmingBulkMismatch doesn't also
+  fire and muddy the label assertion.
+
+labels_applied:
+  - SenderDID/extreme_bulk/1
+
+verdicts:
+  - reject
+
+labels_forbidden:
+  - SenderDID/warming_period/1
+  - SenderDID/ramping_period/1

@@ -1,0 +1,6 @@
+{{define "preheader"}}Confirm the new contact email on your {{.Brand.Name}} domain.{{end}}
+{{template "emailHead" .}}<h1 style="margin:0 0 16px;font-size:28px;line-height:1.2;color:{{.Brand.TextColor}};font-weight:700;font-family:'Young Serif','Iowan Old Style','Palatino Linotype',Palatino,serif;letter-spacing:-0.01em;">Confirm your new email</h1>
+<p style="margin:0 0 12px;">We received a request to change the contact email on <code style="background:{{.Brand.ChipColor}};color:{{.Brand.TextColor}};padding:2px 6px;font-size:14px;font-family:'Atkinson Hyperlegible','Charter','Georgia',serif;">{{.Data.Domain}}</code>. Click below to confirm.</p>
+{{template "cta" (dict "brand" .Brand "url" .Data.VerifyURL "label" "Confirm new email")}}
+<p style="margin:24px 0 0;font-size:14px;color:{{.Brand.MutedColor}};">If you didn't request this change, ignore this email. The address on file stays as it was.</p>
+{{template "emailFoot" .}}

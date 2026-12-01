@@ -1,0 +1,9 @@
+Welcome to {{.Brand.Name}}.
+
+Your domain {{.Data.Domain}} is approved and ready to send. Your reputation is yours. We sign every message with DKIM keys tied to your domain, route through the cooperative relay, and never lock you in. If you ever want to leave, every record stays valid.
+
+Open your dashboard to grab your SMTP credentials or send your first test: {{.Brand.AccountURL}}
+
+Docs: {{.Brand.DocsURL}}
+
+Questions? Reply to this email.
