@@ -22,6 +22,21 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
+func TestSMTPCheckRejectsWhenLabelerIsDisabled(t *testing.T) {
+	const domain = "sender.example.test"
+	handler := newPauseTestHandler(t, func(context.Context, string) (bool, string, error) {
+		return false, "", nil
+	})
+	handler.labelChecker = relay.NewLabelChecker("", nil)
+	err := handler.Check(t.Context(), warmedPauseMember(domain), "a@"+domain, "b@dest.test")
+	if err == nil || !strings.HasPrefix(err.Error(), "451 ") || !strings.Contains(err.Error(), "label verification unavailable") {
+		t.Fatalf("Check = %v, want temporary Labeler unavailability", err)
+	}
+	if depth := handler.queue.Depth(); depth != 0 {
+		t.Fatalf("queue depth = %d, want 0", depth)
+	}
+}
+
 func TestDomainPauseGateQueuesDeduplicatedMemberHealthWebhook(t *testing.T) {
 	store, err := relaystoretest.OpenPath(t, ":memory:")
 	if err != nil {

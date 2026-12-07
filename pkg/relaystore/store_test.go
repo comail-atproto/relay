@@ -1458,7 +1458,7 @@ func TestPendingEnrollments_UniquePerDomain(t *testing.T) {
 }
 
 func TestPendingEnrollments_ListActiveByDID(t *testing.T) {
-	// chainlink #507: /account surfaces in-flight enrollments so a user
+	// /account shows in-flight enrollments so a user
 	// who abandoned the wizard can resume or cancel. The list must be
 	// scoped to the caller's DID and exclude expired rows.
 	s := testStore(t)
@@ -1501,7 +1501,7 @@ func TestPendingEnrollments_ListActiveByDID(t *testing.T) {
 }
 
 func TestPendingEnrollments_DeleteByDIDDomain(t *testing.T) {
-	// chainlink #507: cancel endpoint deletes a pending enrollment by
+	// The cancel endpoint deletes a pending enrollment by
 	// (did, domain). The DID gate is the auth: a session for one DID
 	// must not be able to cancel another DID's enrollment.
 	s := testStore(t)
@@ -2097,8 +2097,8 @@ func TestLatestSuspendEvent(t *testing.T) {
 	}
 }
 
-// TestVerifyEmailByToken_WritesMembersEmailVerified pins the chainlink
-// #374 contract that VerifyEmailByToken (the /verify-email?token= path)
+// TestVerifyEmailByToken_WritesMembersEmailVerified checks that
+// VerifyEmailByToken (the /verify-email?token= path)
 // flips members.email_verified=1 — the canonical signal post-step-3b-1.
 // Without it, a token redemption would clear the per-domain token but
 // leave the account flag false and the user would still appear
@@ -2178,7 +2178,7 @@ func TestVerifyEmailByToken_WritesMembersEmailVerified(t *testing.T) {
 	}
 }
 
-// --- chainlink #386: DKIM private keys encrypted at rest ---
+// --- DKIM private keys encrypted at rest ---
 
 // testStoreWithPIIKey opens an in-memory store with a random PII key set
 // so EncryptBytes is exercised end-to-end.
@@ -2376,7 +2376,7 @@ func TestEnrollMember_EncryptsDKIMAtRest(t *testing.T) {
 	}
 }
 
-// --- chainlink #387: in-place rotation of legacy plaintext DKIM rows ---
+// --- in-place rotation of legacy plaintext DKIM rows ---
 
 func TestRotateLegacyDKIMRows_EncryptsLegacyRowsAndSkipsAlreadyEncrypted(t *testing.T) {
 	s := testStoreWithPIIKey(t)
@@ -2489,7 +2489,7 @@ func TestRotateLegacyDKIMRows_RejectsMissingPIIKey(t *testing.T) {
 	}
 }
 
-// --- chainlink #390: forward_to encryption at rest ---
+// --- forward_to encryption at rest ---
 
 func TestInsertMemberDomain_EncryptsForwardToAtRest(t *testing.T) {
 	s := testStoreWithPIIKey(t)
@@ -2681,7 +2681,7 @@ func TestRotateLegacyForwardToRows_RejectsMissingPIIKey(t *testing.T) {
 	}
 }
 
-// --- chainlink #391: email_verify_token stored as sha256 hash ---
+// --- email_verify_token stored as sha256 hash ---
 
 func TestSetEmailVerifyToken_StoresHashNotRaw(t *testing.T) {
 	s := testStore(t)
@@ -2779,7 +2779,7 @@ func TestVerifyEmailByToken_LegacyPlaintextRowInvalidates(t *testing.T) {
 	}
 }
 
-// --- chainlink #419: per-domain pause -----------------------------
+// --- per-domain pause -----------------------------
 
 func TestPauseDomain_SetsAndExposesPauseInfo(t *testing.T) {
 	s := testStore(t)
@@ -2897,7 +2897,7 @@ func TestUnpauseDomain_AlreadyUnpausedNoOp(t *testing.T) {
 	}
 }
 
-// --- chainlink #433 phase 1: warmup_eligible gate ---------------------
+// --- warmup_eligible gate ---------------------
 
 // TestSetWarmupEligible_FlipsBothWays pins SetWarmupEligible toggles
 // the column in both directions and IsWarmupEligible reads it back.

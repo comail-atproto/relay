@@ -66,14 +66,19 @@ const BoundPIISchemaVersion = 17
 
 // InboxDeliverySchemaVersion prevents old readers from losing bounce attribution for Inbox senders.
 const InboxDeliverySchemaVersion = 18
-const maximumSupportedSchemaVersion = CurrentSchemaVersion
+
+// InboxSigningSchemaVersion is activated with the first stored Inbox claim.
+// Older cleanup writers cannot preserve shared signing keys.
+const InboxSigningSchemaVersion = 26
+const maximumSupportedSchemaVersion = InboxSigningSchemaVersion
 
 // ErrSchemaTooNew rejects a database written by a newer binary, preventing
 // older code from changing data whose schema or meaning it does not understand.
 var ErrSchemaTooNew = errors.New("database schema version is newer than this binary supports — refusing to start")
 
-// EnsureSchemaVersion creates the version ledger and returns its highest version
-// (zero when empty). It returns a wrapped ErrSchemaTooNew for an unsupported version.
+// EnsureSchemaVersion creates the version ledger, caches whether Inbox delivery
+// senders are enabled, and returns the highest recorded version (zero when empty).
+// It returns a wrapped ErrSchemaTooNew for an unsupported version.
 func (s *Store) EnsureSchemaVersion() (dbVersion int, err error) {
 	if _, err := s.db.Exec(`
 		CREATE TABLE IF NOT EXISTS schema_version (
@@ -91,8 +96,9 @@ func (s *Store) EnsureSchemaVersion() (dbVersion int, err error) {
 	return version, err
 }
 
-// Check the ledger and Inbox table in the same snapshot, including for the
-// offline private-field migration which opens SQLite without starting Relay.
+// readSchemaVersion checks the version ledger and the delivery_senders table
+// in one query so callers—including the offline private-field migration that
+// opens SQLite without starting Relay—reject an inconsistent Inbox delivery schema.
 func readSchemaVersion(ctx context.Context, db rowQuerier) (int, bool, error) {
 	var version int
 	var hasSenders, marked bool

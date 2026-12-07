@@ -235,7 +235,7 @@ func TestBuilderConsoleErrorAllowedRequiresOriginAndSession(t *testing.T) {
 }
 
 // TestParseHostRole_Proxy verifies the "proxy" role string maps to
-// relay.RoleProxy (chainlink #1375), and that the existing roles still
+// relay.RoleProxy, and that the existing roles still
 // resolve — a regression here would silently break every public host.
 func TestParseHostRole_Proxy(t *testing.T) {
 	cases := map[string]relay.HostRole{
@@ -266,8 +266,7 @@ func TestParseHostRole_Proxy(t *testing.T) {
 }
 
 // TestBuildHostReverseProxy_DirectorRewritesHostAndSetsForwardedHeaders
-// is the security-critical test for the public reverse proxy (chainlink
-// #1375). It exercises the Director on a synthetic request and asserts:
+// checks the public reverse proxy Director with a synthetic request.
 //
 //   - req.URL.Scheme/Host + req.Host are rewritten to the upstream, so
 //     the upstream server matches its virtual host AND the TLS SNI

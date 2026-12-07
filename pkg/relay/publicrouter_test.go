@@ -280,7 +280,7 @@ func TestNormalizeHost_HandlesIPv6Literal(t *testing.T) {
 }
 
 // TestPublicRouter_ProxyHostDispatchesToProxy verifies a RoleProxy host
-// hands the request to the route's Proxy handler (chainlink #1375), and
+// hands the request to the route's Proxy handler, and
 // that the other roles + fallback remain byte-identical when a proxy
 // route is present in the same router.
 func TestPublicRouter_ProxyHostDispatchesToProxy(t *testing.T) {

@@ -92,7 +92,7 @@ func TestLoadInvalidJSON(t *testing.T) {
 	}
 }
 
-// TestLoadRelayReputation guards the clean-sender wiring (chainlink #855):
+// TestLoadRelayReputation guards the clean-sender wiring:
 // relayReputationURL must round-trip from config.json, and the token must be
 // injectable via the RELAY_REPUTATION_TOKEN env var so it stays out of the
 // world-readable config file. cmd/labeler/main.go enables the reputation
@@ -138,7 +138,7 @@ func TestLoadRelayReputation(t *testing.T) {
 	}
 }
 
-// TestLoadPDSRecheck guards the chainlink #907 knobs: the PDS record
+// TestLoadPDSRecheck verifies that the PDS record
 // re-verification interval and request delay must parse from config.json,
 // default to 24h / 500ms when absent, and accept the negative-duration
 // sentinel that cmd/labeler treats as "disabled".
@@ -245,7 +245,7 @@ func TestValidateWebhookURL(t *testing.T) {
 	}
 }
 
-// gitea mail#1342 / chainlink #1063: the labeler must fail CLOSED when the
+// Gitea mail#1342. The labeler must reject startup when the
 // admin token is unset. RequireAdminToken is the startup seam — it returns
 // ErrNoAdminToken for an empty/whitespace token so cmd/labeler can refuse to
 // start before mounting the unauthenticated /admin/* surface (revoke can

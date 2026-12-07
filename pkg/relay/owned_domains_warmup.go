@@ -31,14 +31,14 @@ import (
 //     via a persisted last-batch-send state file, and pauseable via the
 //     shared-platform pause control. Sends are recorded with kind
 //     shared_platform and the synthetic did:operator: identity. (Formerly
-//     "operator warmup"; chainlink #569a.)
+//     "operator warmup".)
 //
 //  2. Our-domain drip lane — each configured operator/cooperative-owned DID
 //     is warmed in a drip of ONE send per
 //     DripInterval (default 20min + Jitter), dual-domain DKIM (the owned
 //     domain + the operator domain), with the pause + send-test eligibility
 //     gates. Sends are recorded with kind our_domain and the real member DID
-//     as sender_did. (Formerly "member warmup"; chainlink #219/#1356.)
+//     as sender_did. (Formerly "member warmup".)
 //
 // The two lanes keep distinct cadences and DKIM because they warm distinct
 // owned identities with distinct reputation profiles; unifying them under one
@@ -240,7 +240,7 @@ func (w *OwnedDomainsWarmer) runBatchLoop(ctx context.Context, gen uint64) {
 	case <-time.After(w.batchGrace):
 	}
 
-	// Deploy-pacing (chainlink #1239): warming is time-based, not
+	// Deploy-pacing: warming is time-based, not
 	// restart-based. If the last batch was sent less than one interval ago
 	// (persisted across restarts), wait out only the remainder — so a deploy
 	// neither re-fires an immediate batch nor, under frequent deploys, resets
@@ -335,14 +335,9 @@ func (w *OwnedDomainsWarmer) tickDrip(ctx context.Context) {
 	}
 }
 
-// selectOwnedDomain round-robins across the configured owned-DID set,
-// advancing the cursor on each call. With a single owned DID it returns
-// that DID every tick — identical
-// to the former member-warmup behavior, where the fairness rotation over a
-// one-element candidate list always picked it. The multi-tenant fairness
-// machinery (enrollment-timestamp boosting, per-member last-warmed tracking)
-// is intentionally gone: the owned-DID set is a fixed operator configuration,
-// not an enrollment pool. Exported so tests can pin the rotation invariant.
+// selectOwnedDomain rotates through the fixed set of operator-owned
+// DIDs. Each call advances the cursor. With one DID, every call
+// returns that DID.
 func (w *OwnedDomainsWarmer) selectOwnedDomain(dids []string) string {
 	if len(dids) == 0 {
 		return ""
@@ -361,9 +356,8 @@ func (w *OwnedDomainsWarmer) SelectOwnedDomain(dids []string) string {
 
 // SharedPlatformPauseControl exposes the shared-platform batch lane's pause
 // state to the admin UI without giving the UI ownership of the warmer
-// goroutine. The UI calls Pause()/Resume()/IsPaused() on this handle; the
-// batch loop reads the same *atomic.Bool. (Formerly OperatorWarmupPauseControl;
-// renamed to match the shared_platform identity kind. Semantics unchanged.)
+// goroutine. The UI calls Pause()/Resume()/IsPaused() on this handle. The
+// batch loop reads the same *atomic.Bool.
 type SharedPlatformPauseControl struct {
 	paused *atomic.Bool
 }

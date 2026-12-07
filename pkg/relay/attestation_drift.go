@@ -11,25 +11,13 @@ import (
 	"github.com/comail-atproto/comail-relay/pkg/relaystore"
 )
 
-// AttestationDriftReconciler is the chainlink #431 detection job: a
-// periodic background loop that sweeps every active member domain and
-// flags any whose DID has no effective verified-mail-operator label at
-// the labeler — the drifter.example / self.surf drift class, where a
-// member lands status=active in member_domains with no labeler
-// attestation row backing it.
+// AttestationDriftReconciler checks active member domains for an effective
+// verified-mail-operator label. It logs confirmed gaps and sets the
+// atmos_relay_attestation_drift gauge for the affected domain.
 //
-// Detection ONLY. The reconciler never writes attestations or labels;
-// remediation stays manual via the labeler's POST /admin/bootstrap.
-// On drift it emits a log line per domain plus the
-// atmos_relay_attestation_drift{domain=...} gauge so the operator can
-// alert on the gap and backfill deliberately.
-//
-// Failure semantics are deliberately asymmetric:
-//   - labeler reachable + label absent  → drift (alert)
-//   - labeler unreachable / 5xx / bad body → skip the member, keep the
-//     previous gauge verdict; "can't tell" must never read as
-//     "attestation missing" or a labeler outage would page for every
-//     active member at once.
+// An unreachable labeler, 5xx response or invalid body leaves the previous
+// verdict in place. The reconciler only detects drift. Repair is a separate
+// operator action through the labeler's POST /admin/bootstrap.
 type AttestationDriftReconciler struct {
 	store    driftStore
 	labels   DriftLabelQuerier

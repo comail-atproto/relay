@@ -78,7 +78,7 @@ func TestVerifyAllPass(t *testing.T) {
 	}
 }
 
-// TestPass_MXNotRequired pins the chainlink #367 contract: Pass()
+// TestPass_MXNotRequired checks that Pass()
 // must succeed with SPF + DKIM + DMARC even when MX is missing.
 // Sending-only operators (the common case for the relay's members)
 // legitimately publish no MX. Re-introducing MX into Pass() would

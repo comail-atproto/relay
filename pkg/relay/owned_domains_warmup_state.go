@@ -11,16 +11,14 @@ import (
 )
 
 // OwnedDomainsBatchStateFilename is the StateDir file that persists the last
-// shared-platform batch send time (unix seconds) across relay restarts. It's
-// what makes the batch lane's pacing deploy-independent (chainlink #1239):
-// without it, every relay restart (i.e. every deploy) re-fired a batch ~30s
-// after boot.
+// shared-platform batch send time (unix seconds) across relay restarts. This
+// makes batch pacing independent of deploys instead of re-firing a batch ~30s
+// after every restart.
 //
-// The filename is kept as "opwarmup-last.txt" for back-compat with existing
-// installs: a rename would discard the persisted last-send time and cause the
-// first post-upgrade boot to fire an immediate batch, violating the
-// deploy-pacing invariant. The on-disk name is stable; only the in-code
-// concept was renamed from "operator warmup" to "owned-domains warming".
+// The filename is kept as "opwarmup-last.txt" for backward compatibility with
+// existing installs: a rename would discard the persisted last-send time and
+// cause the first post-upgrade boot to fire an immediate batch. Only the
+// in-code name changed from "operator warmup" to "owned-domains warming".
 const OwnedDomainsBatchStateFilename = "opwarmup-last.txt"
 
 // ownedDomainsBatchStartupWait returns how long to wait before the FIRST
@@ -61,9 +59,8 @@ func readOwnedDomainsBatchLast(path string) (time.Time, bool) {
 }
 
 // writeOwnedDomainsBatchLast persists the last-batch-send time atomically
-// (tmp + rename). Best effort: a write failure is logged and ignored — the
-// worst case is the batch re-fires on the next restart, which is the
-// pre-#1239 behavior, not a crash.
+// (tmp + rename). Best effort: write failures are logged and ignored, since the
+// worst case is re-firing the batch on the next restart.
 func writeOwnedDomainsBatchLast(path string, t time.Time) {
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, []byte(strconv.FormatInt(t.Unix(), 10)), 0o644); err != nil {

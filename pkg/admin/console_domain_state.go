@@ -258,11 +258,10 @@ type ConsoleDomainState struct {
 	LabelsKnown            bool   `json:"labelsKnown"`
 	ContactEmail           string `json:"contactEmail,omitempty"`
 
-	// Safety is the same account-level sending decision AccountResponse
-	// carries, repeated here so the domain page can
-	// agree with the account banner without a second request. It describes
-	// the whole account, not this domain alone. Omitted when the binary has
-	// no safety source wired.
+	// Safety is the account-level sending decision from AccountResponse,
+	// repeated here so the domain page agrees with the account banner
+	// without a second request. It describes the whole account, not this
+	// domain alone. Omitted when the binary has no safety source wired.
 	Safety *MemberSafetyStatus `json:"safety,omitempty"`
 	// MarqueDetected reports an at.marque.domain/<domain> record in the user's PDS.
 	// Lookup failure yields false.
@@ -388,8 +387,8 @@ type labelSummary struct {
 	Known       bool
 	HasOperator bool
 	HasRelay    bool
-	// Negation-aware queries determine effective clean-sender status; the basic
-	// fallback uses the active values supplied by its querier.
+	// HasCleanSender is true when an active clean-sender label is returned
+	// by QueryLabelsWithStatus.
 	HasCleanSender bool
 	// Raw contains the active label values used for the account label list.
 	Raw []string

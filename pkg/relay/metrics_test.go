@@ -33,7 +33,7 @@ func TestMetricsRegistration(t *testing.T) {
 		"atmosphere_relay_delivery_queue_depth":         false,
 		"atmosphere_relay_members_total":                false,
 		// All-time gauges consumed by atmos-heartbeat / the iOS status app
-		// by exact name (chainlink #1174/#1175) — a rename must fail here.
+		// by exact name — a rename must fail here.
 		"atmosphere_relay_lifetime_signups_total":       false,
 		"atmosphere_relay_lifetime_messages_sent_total": false,
 		"atmosphere_relay_labeler_reachable":            false,

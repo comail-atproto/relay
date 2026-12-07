@@ -2,7 +2,7 @@
 
 package relay
 
-// Catch-all alias tests at the relay/inbound level (chainlink #1527):
+// Catch-all alias tests at the relay/inbound level:
 // verifies that a catch-all alias (localpart='*') routes arbitrary
 // localparts through the forwarding pipeline, and that system inbound
 // routes (VERP, postmaster, fbl, smoke-sink) are NOT shadowed by a

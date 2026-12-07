@@ -2,16 +2,9 @@
 
 package main
 
-// Offline CLI bounce export (chainlink #914, parent #909).
-//
-//   relay admin export bounces [flags]
-//
-// A scriptable dump of bounced messages in a time range to CSV or JSONL
-// for ops automation (log aggregation, postmortem evidence, weekly
-// review). Runs on atmos-relay where the SQLite DB lives; opens the DB
-// read-only so it can run alongside the live relay without blocking it.
-// Streams via paginated ListBounces (page size 1000) so a million-row
-// dump doesn't load everything into memory.
+// relay admin export bounces reads a time range from SQLite and writes CSV or
+// JSONL. It opens the database read-only on the host that holds the Relay data.
+// ListBounces reads 1,000 rows at a time to bound memory on large exports.
 
 import (
 	"context"

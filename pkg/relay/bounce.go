@@ -25,8 +25,8 @@ type BounceProcessor struct {
 
 	// sentinelEnforcementActive flips the auto-suspend branch into a
 	// no-op log so Sentinel's bounce_surge rule (red at 15%) can own
-	// the action without competing with this legacy 10% path
-	// (chainlink #727). When false (default), behaviour matches the
+	// the action without competing with this legacy 10% path.
+	// When false (default), behaviour matches the
 	// pre-#727 main exactly — the feature is opt-in from main.go.
 	sentinelEnforcementActive bool
 }
@@ -60,14 +60,9 @@ func NewBounceProcessor(store *relaystore.Store, cfg BounceConfig) *BounceProces
 	}
 }
 
-// WithSentinelEnforcement opts the processor into the Phase 3
-// (chainlink #727) migration: when Sentinel is enforcing red-tier
-// suspends, the legacy 10%-bounce auto-suspend path here must defer
-// to Sentinel's bounce_surge rule (red at 15%) so the relay never
-// double-suspends or races between two competing actions. Feedback
-// event recording + warning logs are untouched — only the
-// local hold is skipped. Returns the receiver for
-// fluent construction at the wiring site.
+// WithSentinelEnforcement lets Sentinel own account suspension for bounces.
+// Relay still records feedback and returns "sentinel-defer" when its
+// configured local suspension threshold is reached.
 func (bp *BounceProcessor) WithSentinelEnforcement(active bool) *BounceProcessor {
 	bp.sentinelEnforcementActive = active
 	return bp
@@ -92,7 +87,7 @@ func (bp *BounceProcessor) RecordBounce(ctx context.Context, memberDID, recipien
 // bounce views. Inbound DSNs may not carry a trustworthy original Message-ID,
 // so RecordBounce keeps the empty-ID compatibility path.
 func (bp *BounceProcessor) RecordBounceForMessage(ctx context.Context, memberDID, messageID, recipient, details string) (string, error) {
-	// Defense-in-depth (chainlink #1472): scrub any email-address-shaped
+	// Defense-in-depth: scrub any email-address-shaped
 	// tokens out of the details string before it is persisted to
 	// feedback_events.details. The outbound path scrubs at Queue.deliver
 	// already, but RecordBounce is also called from the inbound bounce
@@ -127,7 +122,7 @@ func (bp *BounceProcessor) RecordBounceForMessage(ctx context.Context, memberDID
 
 	// Check thresholds
 	if stats.BounceRate >= bp.suspendBounceRate {
-		// Phase 3 migration (chainlink #727): when Sentinel is the
+		// Phase 3 migration: when Sentinel is the
 		// enforcer of record, defer to its bounce_surge rule and
 		// skip the local hold. The feedback event has
 		// already been recorded above so audit data is intact.

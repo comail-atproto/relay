@@ -65,12 +65,12 @@ type PDSRecordStats struct {
 
 // NewPDSRecordChecker constructs a checker.
 //
-// plcURL: e.g. "https://plc.directory" (no trailing slash); tests inject
-// an httptest.Server URL. pdsClient is the client used for the
-// attacker-controllable PDS endpoints — production callers MUST pass the
-// SSRF-guarded client (ssrfguard.NewClient). interval is the full-pass
-// cadence; requestDelay is the fair-use gap between network checks within
-// a single pass.
+// plcURL is the PLC directory base URL (for example, "https://plc.directory",
+// with trailing slashes trimmed). Tests inject an httptest.Server URL.
+// pdsClient queries untrusted PDS endpoints, so production callers must pass
+// an SSRF-guarded client (ssrfguard.NewClient). interval is the full-pass
+// cadence, and requestDelay is the fair-use gap between network checks within
+// a pass.
 func NewPDSRecordChecker(manager *label.Manager, st *store.Store, plcURL string, pdsClient *http.Client, interval, requestDelay time.Duration) *PDSRecordChecker {
 	return &PDSRecordChecker{
 		manager:   manager,
@@ -198,19 +198,17 @@ const (
 	recordGone
 )
 
-// checkRecord issues a single com.atproto.repo.getRecord lookup. Returns:
-//   - (recordPresent, nil) on HTTP 200
-//   - (recordGone, nil)    on HTTP 400 whose XRPC error name is exactly
-//     "RecordNotFound" — the PDS's authoritative
-//     "this record does not exist" signal
-//   - (_, err)             on anything else: network error, 5xx, non-400
-//     status, or a 400 carrying any other error
-//     name (InvalidRequest, RepoNotFound, repo
-//     takedown/deactivation states, API drift)
+// checkRecord issues a single com.atproto.repo.getRecord lookup:
+//   - (recordPresent, nil) on HTTP 200.
+//   - (recordGone, nil) on HTTP 400 with XRPC error "RecordNotFound", the
+//     PDS's authoritative signal that the record does not exist.
+//   - (0, err) on any other outcome: network error, 5xx, other non-200 status,
+//     or HTTP 400 with any other error name (InvalidRequest, RepoNotFound,
+//     repo takedown or deactivation states, or API drift).
 //
-// Repo-level states are deliberately NOT treated as revocations here —
-// account lifecycle is the PLC tombstone checker's job, and labels must
-// not come down on ambiguous signals.
+// Repo-level states are not treated as revocations here: account lifecycle
+// belongs to the PLC tombstone checker, and labels must not be removed on
+// ambiguous signals.
 func (p *PDSRecordChecker) checkRecord(ctx context.Context, pdsURL, did, rkey string) (recordStatus, error) {
 	u := pdsURL + "/xrpc/com.atproto.repo.getRecord?" + neturl.Values{
 		"repo":       {did},

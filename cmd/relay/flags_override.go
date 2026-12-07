@@ -2,23 +2,18 @@
 
 package main
 
-// Live flag-override admin endpoints (chainlink #877, P3b).
+// Private Relay flag endpoints require an admin bearer token.
 //
-//	POST   /admin/flags/override   set/replace one flag's override
-//	DELETE /admin/flags/override   remove one flag's override (?key=) or all (?all=true)
-//	GET    /admin/flags/overrides  current override snapshot
+//	POST   /admin/flags/override   set one override
+//	DELETE /admin/flags/override   clear one (?key=) or all (?all=true)
+//	GET    /admin/flags/overrides  read the current overrides
 //
-// All three live on the relay's private-only admin mux and are bearer-authed
-// against the admin token(s). These writes change behavior, so they add: a required
-// X-Comail-Reason header (recorded in an append-only audit log written BEFORE
-// the file swap), a min-interval rate limit (bound a runaway caller), strict
-// validation (Dynamic flags only — oauth_encryption is unreachable), a TTL
-// policy (a flip is DURABLE BY DEFAULT — persistent, never expires; a finite
-// TTL is opt-in and capped — chainlink #1395), and an atomic 0600 file write.
+// A write needs X-Comail-Reason. Relay appends the audit entry before
+// replacing the mode 0600 file. The endpoints rate-limit writes and accept
+// only dynamic flags. They cannot change oauth_encryption.
 //
-// The relay owns the overrides file. Writes apply to the relay's provider
-// immediately; its file watcher (StartOverridesWatcher) also reconciles within
-// its poll interval.
+// Relay applies writes immediately. Its file watcher also reloads persisted
+// values on its polling interval.
 
 import (
 	"crypto/subtle"
@@ -44,24 +39,15 @@ const (
 	// maxOverrideBytes caps the request body for a single override write.
 	maxOverrideBytes = 16 << 10
 
-	// A runtime override is DURABLE BY DEFAULT (chainlink #1395): omitting
-	// ttl_seconds creates a persistent override with NO expiry that lives
-	// until an operator clears it — an operator flip should persist with no
-	// surprise expiry. A finite ttl_seconds is OPT-IN for a temporary
-	// experiment and is still capped so a stale finite override can't outrank
-	// the env var forever.
-	//
-	// maxOverrideTTL caps an operator-supplied FINITE TTL (bearer API + UI).
-	// Persistent (until-cleared) overrides are unbounded by design.
+	// maxOverrideTTL caps a finite bearer API override at seven days.
 	maxOverrideTTL = 7 * 24 * time.Hour
 	// minOverrideWriteInterval rate-limits writes process-wide.
 	minOverrideWriteInterval = 250 * time.Millisecond
 )
 
-// overrideRequest is the POST body: a flag key plus any subset of override
-// directives and an optional TTL (seconds). Omitting ttl_seconds (or 0) makes
-// the override PERSISTENT (never expires); a positive value is a finite
-// lifetime, capped at maxOverrideTTL; negative is rejected.
+// overrideRequest describes the targeting and optional lifetime for one flag.
+// A missing or zero ttl_seconds persists until cleared. A positive value is
+// capped at maxOverrideTTL, and a negative value is rejected.
 type overrideRequest struct {
 	Key        string   `json:"key"`
 	Value      *bool    `json:"value,omitempty"`
@@ -388,7 +374,7 @@ func handleOverrideSet(w http.ResponseWriter, r *http.Request, overridesPath, au
 		http.Error(w, "bad request body", http.StatusBadRequest)
 		return
 	}
-	// ttl_seconds policy (chainlink #1395): durable by default.
+	// ttl_seconds policy: durable by default.
 	//   - omitted / 0  -> PERSISTENT override (zero ExpiresAt, never expires).
 	//   - positive     -> finite override, capped at maxOverrideTTL (a stale
 	//                     finite override must not outrank the env var forever).

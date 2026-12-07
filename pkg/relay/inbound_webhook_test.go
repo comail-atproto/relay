@@ -2,8 +2,8 @@
 
 package relay
 
-// E2E tests for the webhook-targeted alias enqueue path (chainlink #1528
-// P3). When an alias resolves to a webhook target (target_type='webhook'),
+// End-to-end tests for webhook aliases. When an alias resolves to a webhook
+// target (target_type='webhook'),
 // the relay ACCEPTS the SMTP transaction and ENQUEUES the raw message to
 // the inbound_webhook_deliveries table via the P1 accessor instead of
 // forwarding through the SMTP pipeline. The P2 delivery worker that drains
@@ -256,7 +256,7 @@ func TestInboundWebhook_FlagOn_EnqueuesWithCorrectFields(t *testing.T) {
 // TestInboundWebhook_FlagOff_BehavesLikeDisabledAlias: with the
 // alias_forwarding gate off, a webhook alias must produce the exact same
 // SMTP error as a server with no alias support at all — byte-identical,
-// no existence oracle (chainlink #1081). The resolver is never consulted.
+// no existence oracle. The resolver is never consulted.
 func TestInboundWebhook_FlagOff_BehavesLikeDisabledAlias(t *testing.T) {
 	baseline, closeBaseline := newWebhookTestServer(t, true, false, nil) // no aliases, no enqueuer
 	defer closeBaseline()
@@ -475,9 +475,8 @@ func TestInboundWebhook_EnqueuerNil_FailsClosed(t *testing.T) {
 // domainLookup treats `memberDomain` as a REGISTERED member domain with an
 // EMPTY forward_to (ok=true, ""), the exact prod posture for a domain
 // enrolled for outbound that configured no inbound reply mailbox. A
-// catch-all webhook alias is registered on that domain. Used to pin
-// chainlink #1546: the member branch must fall through to the alias
-// resolver instead of 550ing before aliases are consulted.
+// catch-all webhook alias is registered on that domain. The member branch
+// must consult the alias resolver before returning a 550.
 func newMemberDomainWebhookServer(t *testing.T, memberDomain string, aliases map[string]aliasFixture) (*webhookTestEnv, func()) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -530,8 +529,8 @@ func newMemberDomainWebhookServer(t *testing.T, memberDomain string, aliases map
 	return env, func() { srv.Close() }
 }
 
-// TestInboundWebhook_MemberDomainEmptyForward_RoutesCatchAllWebhook pins
-// chainlink #1546: a member domain with no forward_to must consult the
+// TestInboundWebhook_MemberDomainEmptyForward_RoutesCatchAllWebhook checks
+// that a member domain with no forward_to consults the
 // alias resolver, so a catch-all webhook alias on that domain routes an
 // arbitrary localpart to the enqueue path (SMTP 250) instead of 550ing.
 func TestInboundWebhook_MemberDomainEmptyForward_RoutesCatchAllWebhook(t *testing.T) {

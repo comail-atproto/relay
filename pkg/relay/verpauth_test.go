@@ -2,7 +2,7 @@
 
 package relay
 
-// Tests for VERPSigner: HMAC-authenticated VERP bounce addresses (chainlink #1370 C2).
+// Tests for VERPSigner: HMAC-authenticated VERP bounce addresses.
 //
 // Attack scenario pinned here:
 //   An attacker knows victim DID (public atproto identifier).

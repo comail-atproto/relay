@@ -176,8 +176,8 @@ func Init(f Features) *openfeature.Client {
 }
 
 // SetOverrides atomically swaps the provider's live-override snapshot.
-// A nil receiver is a no-op (provider not built). Safe for concurrent use
-// with evaluations — they read the pointer atomically.
+// A nil receiver is a no-op (provider not built), and a nil snapshot
+// clears active overrides. Safe for concurrent use with evaluations.
 func (p *EnvProvider) SetOverrides(o *Overrides) {
 	if p == nil {
 		return
@@ -289,9 +289,9 @@ func EnabledDetails(ctx context.Context, key string, ec openfeature.EvaluationCo
 	return det.Value, det, err
 }
 
-// Enabled is the convenience leaf over EnabledDetails for call sites that
-// only need the bool. It logs on an error-reason resolution so an
-// evaluation error is never silently swallowed, then returns the value.
+// Enabled wraps EnabledDetails for callers that only need the boolean.
+// It logs if EnabledDetails returns an error or an ERROR resolution reason,
+// then returns the evaluated value.
 func Enabled(ctx context.Context, key string, ec openfeature.EvaluationContext) bool {
 	v, det, err := EnabledDetails(ctx, key, ec)
 	if err != nil || det.Reason == openfeature.ErrorReason {

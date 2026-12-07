@@ -579,6 +579,8 @@ func (a *API) serveTestSend(w http.ResponseWriter, r *http.Request, did string) 
 			http.Error(w, "account pending operator approval", http.StatusForbidden)
 		case errors.Is(err, relay.ErrRequiredLabelsMissing):
 			writeError(w, http.StatusForbidden, sentinelTestSendVerificationPending)
+		case errors.Is(err, relay.ErrLabelerUnavailable):
+			writeError(w, http.StatusServiceUnavailable, "test_send_verification_unavailable")
 		default:
 			http.Error(w, "test send failed", http.StatusInternalServerError)
 		}
@@ -893,8 +895,8 @@ func decodeMemberEventsCursor(s string) (ok bool, t time.Time, id int64) {
 
 // serveBounces returns member-scoped envelope metadata without message content.
 // The caller supplies its session DID and checks the feature flag. Store
-// pagination defaults to 50, caps at 200 and floors offsets at zero; malformed
-// query values use those defaults.
+// pagination defaults to 50, caps at 200 and floors offsets at zero. Malformed
+// query values parse as zero and use those bounds.
 func (a *API) serveBounces(w http.ResponseWriter, r *http.Request, did string) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -920,8 +922,8 @@ func (a *API) serveBounces(w http.ResponseWriter, r *http.Request, did string) {
 
 // serveSuppressions returns member-scoped recipient, source and time metadata.
 // The caller supplies its session DID and checks the feature flag. Store
-// pagination defaults to 50, caps at 500 and floors offsets at zero; malformed
-// query values use those defaults.
+// pagination defaults to 50, caps at 500 and floors offsets at zero. Malformed
+// query values parse as zero and use those bounds.
 func (a *API) serveSuppressions(w http.ResponseWriter, r *http.Request, did string) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -1010,9 +1012,10 @@ func (a *API) serveSenderReputation(w http.ResponseWriter, r *http.Request, did 
 	writeJSON(w, http.StatusOK, rep)
 }
 
-// serveDMARCPassRate returns domain authentication counts, defaulting to the
-// past 30 days. Ownership is checked by the caller, which must select domains
-// from ListMemberDomains for its authenticated session DID.
+// serveDMARCPassRate returns domain authentication counts since an optional
+// RFC3339 timestamp, defaulting to the past 30 days. This handler does not verify
+// domain ownership. The caller must select domains from ListMemberDomains for
+// its authenticated session DID.
 func (a *API) serveDMARCPassRate(w http.ResponseWriter, r *http.Request, did string) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)

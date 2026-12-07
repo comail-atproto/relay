@@ -119,6 +119,19 @@ func NewVerifier(expectedAud string, resolver DIDResolver, replayStore ReplaySto
 // On success, the verified Claims are returned after the issuer/JTI claim is
 // committed. Invalid signatures never consume a token ID.
 func (v *Verifier) Verify(ctx context.Context, tokenString, expectedLxm string) (*Claims, error) {
+	return v.verify(ctx, tokenString, expectedLxm, "")
+}
+
+// VerifyForIssuer requires the permitted issuer before DID resolution or replay
+// consumption. Matching claims still require full signature verification.
+func (v *Verifier) VerifyForIssuer(ctx context.Context, tokenString, expectedLxm, expectedIssuer string) (*Claims, error) {
+	if expectedIssuer == "" {
+		return nil, errors.New("serviceauth: permitted issuer required")
+	}
+	return v.verify(ctx, tokenString, expectedLxm, expectedIssuer)
+}
+
+func (v *Verifier) verify(ctx context.Context, tokenString, expectedLxm, expectedIssuer string) (*Claims, error) {
 	parts := strings.Split(tokenString, ".")
 	if len(parts) != 3 {
 		return nil, fmt.Errorf("%w: malformed compact JWT", ErrBadAlg)
@@ -151,6 +164,9 @@ func (v *Verifier) Verify(ctx context.Context, tokenString, expectedLxm string) 
 	iss, _ := raw["iss"].(string)
 	if iss == "" {
 		return nil, fmt.Errorf("%w: iss claim missing or not a string", ErrUnresolvableDID)
+	}
+	if expectedIssuer != "" && iss != expectedIssuer {
+		return nil, errors.New("serviceauth: issuer mismatch")
 	}
 
 	aud, _ := raw["aud"].(string)

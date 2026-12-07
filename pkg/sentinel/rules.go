@@ -628,14 +628,14 @@ func ruleOffHoursBurst(rc RuleContext) *RuleResult {
 	}
 }
 
-// ruleNewSenderVelocity fires when a member in their first 48h hits
-// rate limits aggressively. No maturity gate — this is intended to
-// catch suspicious early ramp-ups before the EMA has any data.
+// ruleNewSenderVelocity fires when a member in their first 48h sends
+// at high volume. No maturity gate — this catches suspicious early
+// ramp-ups before the EMA has any data.
 //
 // Intentionally bypasses the global MinSendsForDetection floor: the
-// rule's tier thresholds (5/8/10 sends) ARE the floor. A negative
-// member age (clock skew or tests with a fake clock predating the
-// member's CreatedAt) is treated as "not a new sender" — never fire.
+// rule's tier thresholds (5/8/10 sends) are the floor. Non-positive
+// member age (clock skew or tests with a fake clock at or before the
+// member's CreatedAt) is treated as "not a new sender" and never fires.
 func ruleNewSenderVelocity(rc RuleContext) *RuleResult {
 	if rc.withinApprovedVolume() {
 		return nil
@@ -643,13 +643,9 @@ func ruleNewSenderVelocity(rc RuleContext) *RuleResult {
 	if rc.MemberAge <= 0 || rc.MemberAge > 48*time.Hour {
 		return nil
 	}
-	// Hourly limit isn't on the profile directly — we use the rule of
-	// thumb from the doc against the warming-tier hourly cap (effective
-	// at the time of evaluation). The relay's rate limiter enforces the
-	// hard cap; this rule fires earlier as a behavioural signal.
-	//
-	// Fixed early-life thresholds treat 5+ sustained sends as yellow, 8+ as
-	// orange, and 10+ as red. The ordinary warming limiter remains the hard cap.
+	// Fixed early-life thresholds treat 5+ window sends as yellow, 8+ as
+	// orange, and 10+ as red. The relay's warming rate limiter enforces the
+	// hard cap. This rule fires earlier as a behavioural signal.
 	switch {
 	case rc.Profile.WindowSends >= 10:
 		return &RuleResult{

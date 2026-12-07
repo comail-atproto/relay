@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/comail-atproto/comail-relay/internal/trustsignal"
@@ -105,12 +106,11 @@ func isValidDomain(domain string) bool {
 	return true
 }
 
-// clientIPFromRemoteAddr strips the port suffix from net/http's
-// RemoteAddr so the rate limiter buckets by IP rather than by
-// (IP, ephemeral-port) pair. Falls back to the raw string if the
-// address is already host-only or otherwise unparseable — better to
-// treat a malformed-looking peer as a single IP than to silently
-// bypass the limiter.
+// clientIPFromRemoteAddr strips the port suffix from net/http's RemoteAddr so
+// the rate limiter buckets by IP rather than by (IP, ephemeral-port) pair. It
+// falls back to the raw string if the address is already host-only or
+// unparseable, treating a malformed peer as one IP rather than bypassing the
+// limiter.
 func clientIPFromRemoteAddr(remoteAddr string) string {
 	host, _, err := net.SplitHostPort(remoteAddr)
 	if err != nil {
@@ -140,6 +140,7 @@ type API struct {
 
 	inboxDomainProvisionToken      string
 	inboxDomainProvisionAuthorizer func(context.Context, string, string, string) error
+	inboxDomainSigningMetric       *prometheus.CounterVec
 
 	bounceReporting BounceReportingService
 
@@ -365,7 +366,7 @@ func NewComplete(store *relaystore.Store, adminToken, domain string, lc *relay.L
 }
 
 func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path == "/internal/inbox/v1/domains/provision" {
+	if r.URL.Path == "/internal/inbox/v1/domains/provision" || r.URL.Path == "/internal/inbox/v1/domains/usage" {
 		a.serveInboxDomainProvision(w, r)
 		return
 	}
@@ -453,10 +454,9 @@ func (a *API) SetPrevAdminToken(token string) {
 }
 
 // SetMigrationEndpointsEnabled toggles the one-time encryption-migration
-// endpoints on or off. When false (the default), the handlers return
-// 404 — a probing scan cannot distinguish "endpoint disabled" from
-// "endpoint never existed." Operators flip this true only for the
-// duration of a migration window, then back to false.
+// endpoints. When false (the default), the handlers return 404 so a probing
+// scan cannot distinguish disabled endpoints from missing ones. Enable this
+// only during a migration window.
 func (a *API) SetMigrationEndpointsEnabled(enabled bool) {
 	a.enableMigrations = enabled
 }

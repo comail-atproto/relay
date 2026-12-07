@@ -8,23 +8,11 @@ import (
 	"time"
 )
 
-// MemberHashCache answers VERP "is this hash a member?" queries from a
-// process-local cache. The previous implementation rebuilt the cache from the
-// full members table on every miss, so a sender pumping random VERP local
-// parts at port 25 could trigger an O(N) full-table scan per inbound message
-// and DoS the relay.
-//
-// This cache adds two defenses:
-//
-//  1. Negative cache. A hash that resolved to "no such member" stays
-//     non-existent for negTTL (default 5 min) — repeat misses for the same
-//     fake hash become O(1).
-//  2. Rebuild rate limit. The positive cache only rebuilds every
-//     rebuildInterval (default 30 s). Repeated misses for *different* fake
-//     hashes can no longer trigger a stampede of full-table scans. New
-//     enrollments are also picked up by a periodic background rebuild
-//     (PeriodicRebuild) so the rebuild-on-miss path is no longer the only
-//     freshness mechanism.
+// MemberHashCache resolves VERP hashes to member DIDs in this process.
+// A confirmed miss goes in the negative cache for five minutes by default.
+// During that time, the same hash skips the table scan. Misses for different
+// hashes can trigger a full reload at most once every 30 seconds by default. PeriodicRebuild also reloads the cache
+// in the background to find new members without waiting for a miss.
 type MemberHashCache struct {
 	mu          sync.RWMutex
 	positive    map[string]string    // hash → DID

@@ -452,13 +452,11 @@ func (s *Store) GetComplaintCountForDomain(ctx context.Context, memberDID, domai
 	return n, nil
 }
 
-// GetDailyBounceCountsForDomain returns a per-day permanent hard-bounce histogram scoped
-// to a single sending domain, aligned to the same oldest-to-newest,
-// zero-filled `days`-length shape as GetDailySendCountsForDomain so the
-// two series can be plotted on the same x-axis. "Bounce" here is the
-// authoritative domain-scoped signal — terminal messages with an SMTP 5xx —
-// not the feedback_events audit rows (those are written without a from_addr
-// join, so they can't always be attributed to a domain).
+// GetDailyBounceCountsForDomain counts terminal SMTP 5xx results for
+// one sending domain and excludes automated sends. It uses the same
+// oldest-first, zero-filled buckets as GetDailySendCountsForDomain.
+// A nonpositive window uses 14 days. The message rows identify the
+// sending domain. Some feedback event rows lack that association.
 func (s *Store) GetDailyBounceCountsForDomain(ctx context.Context, memberDID, domain string, days int) ([]int64, error) {
 	if days <= 0 {
 		days = 14
@@ -724,14 +722,13 @@ func (s *Store) GetUniqueRecipientDomainsSince(ctx context.Context, memberDID st
 	return n, nil
 }
 
-// GetSendCountSince counts ALL messages (any status) inserted for a member
-// since the given time. Used by Osprey event enrichment for sub-hour velocity
-// detection — rate_counters only track hourly/daily windows, so this is the
-// only path to minute-granularity burst data.
+// GetSendCountSince counts messages (any status, excluding automated sends)
+// inserted for a member since the given time. Used by Osprey event enrichment
+// for sub-hour velocity detection — rate_counters only track hourly/daily
+// windows, so this is the only path to minute-granularity burst data.
 //
-// Uses the idx_messages_member_created index so the scan is O(log n + k)
-// where k is the number of rows in the window — trivially cheap at any
-// realistic volume.
+// Uses the idx_messages_member_created index so the scan is O(log n + k) where
+// k is the number of rows in the window.
 func (s *Store) GetSendCountSince(ctx context.Context, memberDID string, since time.Time) (int, error) {
 	var n int
 	err := s.db.QueryRowContext(ctx,

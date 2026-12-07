@@ -100,8 +100,8 @@ func LoadConfig(getenv func(string) string) Config {
 		c.StateDir = "/var/lib/eu-warmer"
 	}
 
-	// StartDate drives the ramp. Absent/garbage ⇒ today (most conservative —
-	// day-1 volume), never a crash.
+	// StartDate (YYYY-MM-DD) drives the ramp. If absent or invalid, default to
+	// today (UTC) for conservative day-1 volume rather than failing.
 	if sd := strings.TrimSpace(getenv("EUWARM_START_DATE")); sd != "" {
 		if t, err := time.Parse("2006-01-02", sd); err == nil {
 			c.StartDate = t.UTC()

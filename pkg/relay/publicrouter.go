@@ -451,20 +451,16 @@ var consoleMarketingPaths = map[string]struct{}{
 	"/pricing":      {},
 }
 
-// consolePagePath maps a build.comail.at root path to the real
-// /account/console/* path the site handler serves, returning ok=false
-// when the request should pass through unchanged (assets, API, auth, or
-// anything that is not a console page).
+// consolePagePath maps a build.comail.at path to the real /account/console/*
+// path the site handler serves, returning ok=false when the request should pass
+// through unchanged (assets, API, auth, marketing pages, or /account).
 //
-// Console pages are: "/" (domains home), the single-segment pages
-// (deliverability, sent, rules, aliases, api-keys, webhooks, bounces,
-// suppressions, …) which never contain a "." in the segment, and the
-// per-domain detail under "/domains/<domain>" or "/receiving/<domain>" whose
-// segment DOES contain dots. The exact /account path keeps its original
-// handler for non-page requests. Page bookmarks redirect before this rewrite.
-// Domain setup links follow legacyBuilderConsolePath. Assets carry a file
-// extension in the last segment, so a single dotted segment outside /domains/
-// is treated as an asset and passed through.
+// Console pages are: "/" (domains home), "/account/settings", single-segment
+// pages (deliverability, sent, rules, aliases, api-keys, webhooks, bounces,
+// suppressions, …) without a "." in the segment, per-domain detail under
+// "/domains/<domain>" or "/receiving/<domain>" whose segment contains dots,
+// and "/dmarc/<id>" for a positive integer report ID. A dotted single segment
+// is treated as a root asset and passed through.
 func consolePagePath(path string) (string, bool) {
 	if path == "/recover" || strings.HasPrefix(path, "/recover/") {
 		return "", false

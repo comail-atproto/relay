@@ -2,7 +2,7 @@
 
 package relaystore
 
-// Relay-local event store. Replaces Druid for Osprey rule-evaluation events.
+// Relay stores Osprey rule-evaluation events locally.
 //
 // The relay consumes Osprey's `osprey.execution_results` Kafka topic and
 // inserts one row per decoded event. Kafka offset is UNIQUE: re-reading
@@ -258,12 +258,9 @@ type EventTypeSelector struct {
 // ListRelayEventsByCursorFilter parameterizes a keyset-paginated,
 // member-scoped read of relay_events.
 //
-// Ordering is (event_timestamp DESC, id DESC) — the same total order the
-// keyset cursor encodes. That order is stable under concurrent inserts:
-// a row inserted between two page reads gets a newer timestamp (and a
-// higher id), so it sorts strictly ahead of any cursor already issued
-// and can never shift a page boundary backwards. No row a client has
-// already seen is repeated, and no older row is skipped.
+// Page by event_timestamp DESC, then id DESC. The cursor marks where
+// to resume in that order. New rows ahead of the cursor wait for a fresh
+// listing. A replayed event can appear later if it sorts after the cursor.
 type ListRelayEventsByCursorFilter struct {
 	// SenderDID scopes the query to a single member. REQUIRED: an empty
 	// SenderDID returns zero rows (fail-closed) so a caller that forgets

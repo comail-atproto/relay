@@ -378,7 +378,7 @@ func TestEmailVerification_DomainContactBody_StillMentionsDomain(t *testing.T) {
 	}
 }
 
-// TestStagingOpMailSender_RoundtripsToCatcher pins the chainlink #383
+// TestStagingOpMailSender_RoundtripsToCatcher pins the
 // Phase 1 contract: StagingOpMailSender submits via plain SMTP (no
 // MX lookup, no TLS) to the supplied addr. Reuses the fakeMTA helper
 // from integration_deliver_test.go as a stand-in for mailpit's

@@ -198,11 +198,14 @@ func main() {
 		Timeout:   10 * time.Second,
 		Transport: otelhttp.NewTransport(http.DefaultTransport),
 	})
+	if cfg.LabelerURL == "" {
+		log.Print("staging: labeler disabled")
+	}
 	if cfg.LabelerAdminURL != "" {
 		// Admin RPCs need the internal labeler URL because public proxies
 		// may reject /admin/ paths.
 		labelChecker.SetAdminURL(cfg.LabelerAdminURL)
-	} else if cfg.LabelerAdminToken != "" {
+	} else if cfg.LabelerURL != "" && cfg.LabelerAdminToken != "" {
 		log.Printf("config.labeler_admin_url_unset: admin RPCs will use LabelerURL=%q. If that URL fronts a public Caddy with /admin/* 404, deletes and relabel will silently fail.", cfg.LabelerURL)
 	}
 	if cfg.LabelerAdminToken != "" {
@@ -211,7 +214,7 @@ func main() {
 	labelChecker.SetAdminCallsMetric(metrics.LabelerAdminCalls)
 	// Probe the admin URL before serving traffic, with a five-second deadline.
 	// A 404 fails startup; network failures leave startup available.
-	if cfg.LabelerAdminToken != "" {
+	if cfg.LabelerURL != "" && cfg.LabelerAdminToken != "" {
 		probeCtx, probeCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		if err := labelChecker.ProbeAdminReachable(probeCtx); err != nil {
 			probeCancel()
@@ -431,6 +434,14 @@ func main() {
 		slog.Error("configure Inbox alias senders", "err", err)
 		os.Exit(1)
 	}
+	if err := submissions.configureInboxDomainSigning(cfg); err != nil {
+		slog.Error("configure Inbox domain signing", "err", err)
+		os.Exit(1)
+	}
+
+	if submissions.inboxDomainSigning != nil {
+		defer submissions.inboxDomainSigning.Close()
+	}
 	memberLookup := submissions.Lookup
 	sendCheck := submissions.Check
 	onAccept := submissions.Accept
@@ -487,16 +498,17 @@ func main() {
 	domainPauseEvaluator.Start(ctx)
 	log.Printf("domain_pause.evaluator_started")
 
-	// Detect domains missing an effective verified-mail-operator label.
-	// The sweep reports drift; it does not issue labels or backfill records.
-	attestationDrift := relay.NewAttestationDriftReconciler(relay.AttestationDriftConfig{
-		Store:    store,
-		Labels:   labelChecker,
-		Metrics:  metrics,
-		Interval: time.Duration(cfg.AttestationDriftIntervalMinutes) * time.Minute,
-	})
-	attestationDrift.Start(ctx)
-	log.Printf("attestation_drift.reconciler_started: interval=%v", attestationDrift.Interval())
+	if cfg.LabelerURL != "" {
+		// Report drift without altering attestations.
+		attestationDrift := relay.NewAttestationDriftReconciler(relay.AttestationDriftConfig{
+			Store:    store,
+			Labels:   labelChecker,
+			Metrics:  metrics,
+			Interval: time.Duration(cfg.AttestationDriftIntervalMinutes) * time.Minute,
+		})
+		attestationDrift.Start(ctx)
+		log.Printf("attestation_drift.reconciler_started: interval=%v", attestationDrift.Interval())
+	}
 
 	// Reload TLS certificates for STARTTLS without restarting. An unavailable
 	// certificate leaves SMTP running without STARTTLS.
@@ -619,6 +631,10 @@ func main() {
 		ospreyEnforcer:           ospreyEnforcer,
 		memberSafetyPolicyCheck:  memberSafetyPolicyCheck,
 	}
+	adminDependencies.inboxDomainProvisionToken = submissions.inboxDomainProvisionToken
+	adminDependencies.inboxDomainProvisionAuthorizer = func(ctx context.Context, did, domain, claim string) error {
+		return submissions.authorizeInboxDomainSigning(ctx, did, domain, claim, "provision")
+	}
 	adminServer, adminAPI, _, applicationRuntime := setupAdminServer(adminDependencies)
 	applicationServers, err := startApplicationAuthorities(adminDependencies, applicationRuntime, activatedListeners)
 	if err != nil {
@@ -706,29 +722,31 @@ func main() {
 	})
 	log.Printf("webhooks.dispatcher.enabled")
 
-	// Retry label revocation durably with backoff; expose queue depth
-	// and age so a labeler outage remains visible.
-	revokeWorker := relay.NewRevokeWorker(relay.RevokeWorkerConfig{
-		Store:  store,
-		Client: labelChecker,
-	})
-	revokeWorker.SetMetrics(metrics.PendingRevocations, metrics.PendingRevocationOldestSeconds)
-	relay.GoSafe("revoke.worker", func() {
-		revokeWorker.Run(ctx)
-	})
-	log.Printf("revoke.worker.enabled")
+	if cfg.LabelerURL != "" {
+		// Retry label revocation durably with backoff; expose queue depth
+		// and age so a labeler outage remains visible.
+		revokeWorker := relay.NewRevokeWorker(relay.RevokeWorkerConfig{
+			Store:  store,
+			Client: labelChecker,
+		})
+		revokeWorker.SetMetrics(metrics.PendingRevocations, metrics.PendingRevocationOldestSeconds)
+		relay.GoSafe("revoke.worker", func() {
+			revokeWorker.Run(ctx)
+		})
+		log.Printf("revoke.worker.enabled")
 
-	// Retry unrevocation durably so re-enrollment can recover after
-	// a labeler outage.
-	unrevokeWorker := relay.NewUnrevokeWorker(relay.UnrevokeWorkerConfig{
-		Store:  store,
-		Client: labelChecker,
-	})
-	unrevokeWorker.SetMetrics(metrics.PendingUnrevocations, metrics.PendingUnrevocationOldestSeconds)
-	relay.GoSafe("unrevoke.worker", func() {
-		unrevokeWorker.Run(ctx)
-	})
-	log.Printf("unrevoke.worker.enabled")
+		// Retry unrevocation durably so re-enrollment can recover after
+		// a labeler outage.
+		unrevokeWorker := relay.NewUnrevokeWorker(relay.UnrevokeWorkerConfig{
+			Store:  store,
+			Client: labelChecker,
+		})
+		unrevokeWorker.SetMetrics(metrics.PendingUnrevocations, metrics.PendingUnrevocationOldestSeconds)
+		relay.GoSafe("unrevoke.worker", func() {
+			unrevokeWorker.Run(ctx)
+		})
+		log.Printf("unrevoke.worker.enabled")
+	}
 
 	// Deliver inbound webhooks with signatures, durable retries, and
 	// terminal-row cleanup. Resolve and pin destinations through the SSRF

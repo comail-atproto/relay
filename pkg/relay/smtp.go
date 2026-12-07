@@ -75,7 +75,7 @@ type MemberWithDomains struct {
 	DailyLimit  int
 	// Plan is the member's commercial tier — propagated into AuthMember
 	// on AUTH and consumed by the per-tier rate limiter. Empty falls
-	// back to self-host at the call site. chainlink #533.
+	// back to self-host at the call site.
 	Plan string
 	// AccountClass is the operator-approved sender policy profile. It is
 	// intentionally independent from Plan; only the enterprise profile has
@@ -83,22 +83,18 @@ type MemberWithDomains struct {
 	AccountClass string
 	CreatedAt    time.Time
 	// FoundingMember marks a member carrying the permanent founding-seat
-	// entitlement (chainlink #882). Propagated into AuthMember on AUTH so the
+	// entitlement. Propagated into AuthMember on AUTH so the
 	// send path can resolve the founder account-limit floor via the entitlements
 	// resolver — the seat grant is orthogonal to Plan (#989).
 	FoundingMember bool
-	// WarmingOverride is the operator-pinned warming tier (chainlink
-	// #665): "warming", "ramping", "warmed", or "" when the tier follows
+	// WarmingOverride is the tier pinned by an operator. Values are "warming",
+	// "ramping", "warmed", or "" when the tier follows
 	// the age-based curve. Propagated into AuthMember on AUTH so the
 	// send path resolves warming limits via the *WithOverride variants.
 	WarmingOverride string
 	Domains         []DomainInfo
-	// APIKeys are the member's account-owned, non-revoked API keys
-	// (chainlink #350). Auth verifies a presented Bearer/SMTP key against
-	// these FIRST (MatchAPIKey), falling back to the legacy per-domain
-	// Domains[i].APIKeyHash during cutover. Empty on a member that has no
-	// api_keys rows yet (e.g. the backfill migration hasn't run) — the
-	// fallback keeps them authenticating.
+	// APIKeys contains active account-owned keys. MatchAPIKey checks them
+	// before the legacy hashes on Domains.
 	APIKeys []APIKeyAuth
 }
 
@@ -109,13 +105,11 @@ type DomainInfo struct {
 	DKIMKeys     *DKIMKeys
 	DKIMSelector string
 	CreatedAt    time.Time
-	// WarmStartAt is the operator-advanceable warming clock for this domain
-	// (chainlink #551/#552). Zero value means "use CreatedAt" — the fall-back
-	// preserves pre-migration behavior for rows that haven't been backfilled.
+	// WarmStartAt is the operator-adjustable start of domain warming.
+	// If it is unset, the relay uses CreatedAt.
 	WarmStartAt time.Time
-	// WarmingOverride is the per-domain operator warming-tier override
-	// (chainlink #1223). "" = none; takes precedence over the account-level
-	// override when resolving this domain's warming gate.
+	// WarmingOverride pins this domain's tier ahead of the account override.
+	// An empty value leaves the account override or age-based tier in effect.
 	WarmingOverride string
 	// Optional per-domain ceilings. Zero means inherit the account limits;
 	// the submission path always takes min(account, domain).
@@ -179,13 +173,13 @@ type AuthMember struct {
 	// "business", "agency"). Empty string resolves to self-host at the
 	// rate-limit call site so a missing column never silently unlocks a
 	// higher tier. Drives the per-tier monthly quota + self-host hourly
-	// hard ceiling (chainlink #533).
+	// hard ceiling.
 	Plan string
 	// AccountClass carries the sender policy profile into all submission paths.
 	// Empty is treated as standard by the policy gate.
 	AccountClass string
 	// FoundingMember marks a member carrying the permanent founding-seat
-	// entitlement (chainlink #882). The send path floors a founder's account
+	// entitlement. The send path floors a founder's account
 	// ceiling at the founder grant (100/1000) via the entitlements resolver,
 	// regardless of the stored hourly/daily columns, so a runtime-stamped
 	// founder isn't throttled to the free default (#989). Orthogonal to Plan.
@@ -193,22 +187,15 @@ type AuthMember struct {
 	// CreatedAt is the ACCOUNT's creation time — drives the account-wide
 	// warming curve + per-DID rate ceiling.
 	CreatedAt time.Time
-	// DomainCreatedAt is the SENDING domain's creation time (chainlink
-	// #929). Drives the per-domain warming gate so a brand-new domain on an
-	// old/warmed account ramps on its own curve and cannot ride the
-	// account's warmth. Zero value falls back to CreatedAt at the call site.
+	// DomainCreatedAt starts this domain's own warming clock if no explicit
+	// start is set. The relay uses account creation if both domain dates
+	// are missing.
 	DomainCreatedAt time.Time
-	// DomainWarmStartAt is the operator-advanceable warming clock for the
-	// sending domain (chainlink #992 / #551 / #552). When non-zero this
-	// overrides DomainCreatedAt as the origin of the domain's warming curve,
-	// allowing an operator to advance (or reset) the ramp without touching
-	// created_at. Zero falls back to DomainCreatedAt at the call site.
+	// DomainWarmStartAt lets an operator change the domain's warming clock
+	// without changing its creation date.
 	DomainWarmStartAt time.Time
-	// DomainWarmingOverride is the per-domain operator warming-tier override
-	// for the SENDING domain (chainlink #1223). When set it takes precedence
-	// over the account-level WarmingOverride when resolving the per-domain
-	// gate, so a single domain can be pinned without affecting the account or
-	// other domains. Empty falls back to WarmingOverride then age.
+	// DomainWarmingOverride pins this domain's tier. Otherwise the relay
+	// uses the account override or the domain's warming clock.
 	DomainWarmingOverride string
 	// DomainHourlyLimitOverride / DomainDailyLimitOverride are optional
 	// ceilings for the resolved sending domain. They constrain only the
@@ -216,8 +203,8 @@ type AuthMember struct {
 	// ceiling shared across every domain.
 	DomainHourlyLimitOverride int
 	DomainDailyLimitOverride  int
-	// WarmingOverride is the operator-pinned warming tier (chainlink
-	// #665). Carried from MemberWithDomains so Check() resolves the
+	// WarmingOverride is the tier pinned by an operator. It comes from
+	// MemberWithDomains so Check() resolves the
 	// warming curve through the override-aware tier functions. Empty
 	// when no override is set.
 	WarmingOverride string
@@ -233,18 +220,10 @@ type SendCheckFunc func(ctx context.Context, member *AuthMember, from, to string
 // DB/service calls cancel if the client disconnects mid-DATA.
 type OnAcceptFunc func(ctx context.Context, member *AuthMember, from string, to []string, data []byte) error
 
-// OnAuthSuccessFunc is invoked after a successful SMTP AUTH PLAIN
-// match. The wiring stamps the last-used timestamp so the
-// /account/api-keys surface can show members when their credential last
-// authenticated. keyID is the matched api_keys.id (chainlink #350) and is
-// the row the wiring stamps; when keyID is "" the match came from the
-// legacy per-domain member_domains.api_key_hash fallback and the wiring
-// stamps that domain's api_key_last_used_at instead. domain is the resolved
-// sending domain (may be "" for an all-domains key that hasn't issued MAIL
-// FROM yet — the keyID path doesn't need it). Nil-safe: the SMTP path works
-// fine without it (production wires this; tests usually don't). Must not
-// block the auth path — implementations fire-and-forget in a goroutine with
-// a short context.
+// OnAuthSuccessFunc records when a key authenticated. A nonempty keyID
+// identifies the account key, even before MAIL FROM supplies a domain. An
+// empty keyID identifies a legacy key on domain. The callback is optional
+// and must return promptly so it does not delay AUTH.
 type OnAuthSuccessFunc func(did, domain, keyID string)
 
 // SMTPServer wraps go-smtp to provide an SMTP submission server.
@@ -421,14 +400,8 @@ type smtpSession struct {
 	member        *AuthMember
 	from          string
 	to            []string
-	// allDomainsKey is set when AUTH matched an account-scoped API key
-	// (scope_domain == '', chainlink #350). Such a key does NOT pin a
-	// single domain at AUTH time — the sending domain is whatever MAIL
-	// FROM names — so domain resolution + the DNS gate are deferred to
-	// Mail(), which re-resolves on every MAIL FROM (so an RSET to a
-	// different owned domain within one session works). When false the
-	// session is a classic domain-scoped (or legacy-fallback) session and
-	// member is pinned at AUTH exactly as before.
+	// An all-domains key checks the owned sender domain on each MAIL FROM.
+	// A domain-scoped or legacy key binds the session to a domain at AUTH.
 	allDomainsKey bool
 	authMember    *MemberWithDomains // member metadata for deferred resolution; nil unless allDomainsKey
 	authDomains   []DomainInfo       // owned domains the all-domains key may send from
@@ -508,12 +481,8 @@ func (s *smtpSession) Auth(mech string) (sasl.Server, error) {
 
 		mwd, err := s.server.memberLookup(s.sessionCtx, username)
 		if err != nil {
-			// Pass through SMTPError values from the lookup unchanged so
-			// callers (Osprey cold-cache 451, deletion-pending 535, etc.)
-			// can surface honest, code-appropriate messages. Without this,
-			// every Lookup error collapses into a generic 454, which both
-			// loses information and tells the client "transient" when the
-			// cause is permanent (chainlink #810).
+			// Keep the lookup's SMTP status when it distinguishes a temporary
+			// failure from a permanent denial.
 			var smtpErr *smtp.SMTPError
 			if errors.As(err, &smtpErr) {
 				log.Printf("smtp.auth: did=%q ip=%q success=false failure_reason=lookup_smtperror code=%d msg=%q", loghash.ForLog(username), loghash.Member(s.conn.Hostname()), smtpErr.Code, smtpErr.Message)
@@ -529,14 +498,8 @@ func (s *smtpSession) Auth(mech string) (sasl.Server, error) {
 			}
 		}
 		if mwd == nil {
-			// Burn bcrypt-shaped CPU so the unknown-DID response time
-			// matches the "known DID, wrong key" branch below. Without
-			// this, unknown DIDs return in <1ms while bad-key returns
-			// ~100ms — a reliable DID-enumeration oracle accessible by
-			// anyone who can speak SMTP at the submission listener.
-			// Mirrors the HTTP /v1/send mitigation in cmd/relay/send_api.go
-			// and the admin self-service pattern in internal/admin/api_member_self.go.
-			// See chainlink #592 / CR-6.
+			// Do comparable password-verification work for an unknown DID
+			// to reduce the timing difference from a known DID with a bad key.
 			EqualizeAPIKeyBcryptTiming(password)
 			log.Printf("smtp.auth: did=%q ip=%q success=false failure_reason=unknown_did", loghash.ForLog(username), loghash.Member(s.conn.Hostname()))
 			authFail()
@@ -547,12 +510,8 @@ func (s *smtpSession) Auth(mech string) (sasl.Server, error) {
 			}
 		}
 
-		// Match the presented key against the member's credentials:
-		// account-owned api_keys first (carrying per-key scope +
-		// revocation), then the legacy per-domain hash as the cutover
-		// fallback (chainlink #350). A key that matched recently is
-		// confirmed from memory; any other key gets a bcrypt comparison per
-		// candidate, so a wrong key keeps the pre-#350 timing shape.
+		// Named keys carry their scope. Legacy keys use the domain whose
+		// hash matched. A cached match still needs a current credential.
 		match, ok := mwd.MatchAPIKey(password)
 		if !ok {
 			log.Printf("smtp.auth: did=%q ip=%q success=false failure_reason=bad_api_key", loghash.ForLog(username), loghash.Member(s.conn.Hostname()))
@@ -691,7 +650,7 @@ func (s *smtpSession) Auth(mech string) (sasl.Server, error) {
 		// Stamp last-used. Fire-and-forget so a slow store write can't
 		// stall the SMTP session; the hook implementation owns its own
 		// context + error logging. keyID routes the stamp to api_keys
-		// (chainlink #350) or, when "" (legacy fallback), to the domain.
+		// or, when "" (legacy fallback), to the domain.
 		if s.server.onAuthSuccess != nil {
 			s.server.onAuthSuccess(mwd.DID, matched.Domain, match.KeyID)
 		}
@@ -830,7 +789,7 @@ func (s *smtpSession) Mail(from string, opts *smtp.MailOptions) error {
 	senderDomain := strings.ToLower(parts[1])
 
 	if allDomainsKey {
-		// Account-scoped key (chainlink #350): the sending domain is
+		// Account-scoped key: the sending domain is
 		// whatever MAIL FROM names, but it MUST be a domain the account
 		// owns. Resolve it here (re-resolving on every MAIL FROM so an
 		// RSET to a different owned domain within the session works) and

@@ -183,21 +183,11 @@ func (u *Unsubscriber) HeaderValues(memberDID, recipient string, now time.Time) 
 	return
 }
 
-// Handler returns an http.Handler that serves GET /u/{token} and POST /u/{token}.
-//
-// POST: RFC 8058 one-click unsubscribe. Body is ignored (per spec, MUAs send
-//
-//	"List-Unsubscribe=One-Click" but we accept any body). Records suppression,
-//	returns 200 with minimal text/plain body.
-//
-// GET:  Human-facing confirmation page. Records suppression on click and
-//
-//	returns a minimal HTML confirmation.
-//
-// Invalid/expired tokens return 404 (to avoid leaking whether the signing
-// key has changed).
-//
-// The handler is mounted under /u/ with trailing-slash strip.
+// Handler serves /u/{token}. A valid GET records the suppression and
+// shows an HTML confirmation. A valid RFC 8058 POST ignores the body,
+// records the suppression, and returns a short plain-text response.
+// HEAD checks the link without changing anything. Invalid and expired
+// tokens return 404.
 func (u *Unsubscriber) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Expect /u/{token}. r.URL.Path has been routed via /u/ prefix.

@@ -61,6 +61,26 @@ func (s *Store) GetDomainRateCount(ctx context.Context, did, domain, windowType 
 	return count, err
 }
 
+type SendRateCounts struct {
+	Hourly, Daily, DomainHourly, DomainDaily int
+}
+
+// GetSendRateCounts reads all four enforced counters in one SQLite snapshot.
+func (s *Store) GetSendRateCounts(ctx context.Context, did, domain string, at time.Time) (SendRateCounts, error) {
+	at = at.UTC()
+	hour, day := formatTime(at.Truncate(time.Hour)), formatTime(at.Truncate(24*time.Hour))
+	var counts SendRateCounts
+	err := s.db.QueryRowContext(ctx, `SELECT
+		COALESCE((SELECT count FROM rate_counters WHERE member_did=? AND window_type=? AND window_start=?),0),
+		COALESCE((SELECT count FROM rate_counters WHERE member_did=? AND window_type=? AND window_start=?),0),
+		COALESCE((SELECT count FROM domain_rate_counters WHERE member_did=? AND domain=? AND window_type=? AND window_start=?),0),
+		COALESCE((SELECT count FROM domain_rate_counters WHERE member_did=? AND domain=? AND window_type=? AND window_start=?),0)`,
+		did, WindowHourly, hour, did, WindowDaily, day,
+		did, domain, WindowHourly, hour, did, domain, WindowDaily, day,
+	).Scan(&counts.Hourly, &counts.Daily, &counts.DomainHourly, &counts.DomainDaily)
+	return counts, err
+}
+
 // CheckAndIncrementDomainRate returns the prior count and atomically charges
 // one domain window.
 func (s *Store) CheckAndIncrementDomainRate(ctx context.Context, did, domain, windowType string, windowStart time.Time, count, limit int) (int, error) {

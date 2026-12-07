@@ -27,7 +27,7 @@ const defaultOspreyEnforcerTTL = 5 * time.Minute
 // result can be served past its fresh-TTL when Osprey is unreachable.
 // 1 hour — long enough that brief Osprey outages don't disrupt sends,
 // short enough that revoked or newly-applied auto_suspended labels
-// can't persist indefinitely. Chainlink #434.
+// can't persist indefinitely.
 const defaultOspreyEnforcerMaxStaleAge = 1 * time.Hour
 
 // OspreyEnforcer checks whether a DID has been assigned the auto_suspended
@@ -51,16 +51,15 @@ type OspreyEnforcer struct {
 	client *http.Client
 	ttl    time.Duration
 
-	// maxStaleAge caps how long fail-stale (serving cached labels when
-	// Osprey is unreachable) is willing to serve a result past its
-	// fresh-TTL. Beyond this age, the cached entry is treated as
-	// equivalent to a cold cache — the failClosedOnColdCache policy
+	// maxStaleAge caps the total age (since fetch) of a cached result that
+	// fail-stale will serve when Osprey is unreachable. Beyond this age, the
+	// cached entry is treated as a cold cache and failClosedOnColdCache
 	// decides what to do (default: reject sends with ErrOspreyColdCache).
 	//
 	// Without this, a revoked auto_suspended label could persist
-	// indefinitely while Osprey is down — and worse, a newly-applied
+	// indefinitely while Osprey is down, and a newly-applied
 	// auto_suspended label couldn't propagate because the relay would
-	// keep serving the older "good" cached result. Chainlink #434.
+	// keep serving the older cached result.
 	maxStaleAge time.Duration
 
 	mu    sync.RWMutex
@@ -565,12 +564,12 @@ func (e *OspreyEnforcer) activeLabelsFor(ctx context.Context, did string, forceR
 		if forceRefresh {
 			return nil, false, fmt.Errorf("osprey authoritative refresh: %w", result.err)
 		}
-		// Fail-stale: serve cached labels — but only if the cache entry
-		// is within `maxStaleAge` of being fresh. Beyond that, a revoked
+		// Fail-stale: serve cached labels if the cache entry is complete and
+		// within maxStaleAge of fetchedAt. Beyond that, a revoked
 		// auto_suspended label could persist for arbitrary lengths of
 		// time during an Osprey outage, and newly-applied auto_suspended
 		// labels couldn't reach the relay. maxStaleAge = 0 disables the
-		// cap (legacy unlimited fail-stale). Chainlink #434.
+		// cap (unlimited fail-stale).
 		e.mu.RLock()
 		entry, ok = e.cache[did]
 		e.mu.RUnlock()

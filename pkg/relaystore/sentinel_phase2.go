@@ -325,7 +325,7 @@ func (s *Store) ListSentinelAlerts(ctx context.Context, filter SentinelAlertFilt
 	}
 	// Keyset cursor for ORDER BY created_at DESC, id DESC: only rows strictly
 	// older than (CursorTime, CursorID). The id tie-break is mandatory —
-	// created_at is not unique (chainlink #1316).
+	// created_at is not unique.
 	if filter.HasCursor {
 		conds = append(conds, "(created_at < ? OR (created_at = ? AND id < ?))")
 		ct := formatTime(filter.CursorTime)
@@ -462,7 +462,7 @@ type SentinelAlertFilter struct {
 	Since time.Time
 	// HasCursor + CursorTime + CursorID position the keyset on
 	// (created_at DESC, id DESC). When HasCursor is false the query starts
-	// from the newest row (chainlink #1316).
+	// from the newest row.
 	HasCursor  bool
 	CursorTime time.Time
 	CursorID   int64
@@ -706,7 +706,7 @@ func (s *Store) CountActiveSentinelOverridesByType(ctx context.Context, now time
 }
 
 // SentinelOverrideUnblock is the override_type written by the
-// /admin/sentinel/{did}/unblock audit path (chainlink #727). Rows of
+// /admin/sentinel/{did}/unblock audit path. Rows of
 // this type are immediately superseded so they never affect active-
 // override evaluation — they exist purely as a forensic record of who
 // reversed a sentinel-originated suspension and why.

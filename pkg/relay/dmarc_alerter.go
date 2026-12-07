@@ -38,12 +38,12 @@ const (
 	DMARCAlertCritical DMARCAlertSeverity = "critical"
 )
 
-// DMARCAlertConfig controls the alerter thresholds. Zero-value config is
-// usable: the defaults below match the spec in chainlink #740.
+// DMARCAlertConfig sets the alert thresholds and reporting window.
+// Nonpositive values use the defaults below.
 type DMARCAlertConfig struct {
-	// WarningFailRate above which a warning fires. Default 0.10 (10%).
+	// WarningFailRate is the minimum failure fraction for a warning. Default 10%.
 	WarningFailRate float64
-	// CriticalFailRate above which a critical fires. Default 0.25 (25%).
+	// CriticalFailRate is the minimum failure fraction for a critical alert. Default 25%.
 	CriticalFailRate float64
 	// MinRecordCount below which no alert fires (insufficient sample).
 	// Default 50.
@@ -132,13 +132,9 @@ func (a *DMARCAlerter) SetNotifier(n DMARCNotifier) {
 	a.notifier = n
 }
 
-// EvaluateReport is called once per successfully-ingested DMARC report.
-// It is fail-soft: any error is logged but does not propagate (the
-// caller already persisted the report and acked the SMTP delivery).
-//
-// Nil receiver / nil report / empty policy domain are all short-
-// circuited as no-ops so the inbound handler can call this
-// unconditionally without guarding.
+// EvaluateReport checks the policy domain in an ingested report. It logs
+// lookup and notification errors separately from accepting the report.
+// A missing report or policy domain leaves nothing to evaluate.
 func (a *DMARCAlerter) EvaluateReport(ctx context.Context, report *dmarc.AggregateReport) {
 	if a == nil || report == nil {
 		return
@@ -155,9 +151,7 @@ func (a *DMARCAlerter) EvaluateReport(ctx context.Context, report *dmarc.Aggrega
 		return
 	}
 	if rate.TotalCount < a.cfg.MinRecordCount {
-		// Insufficient signal — a 100%-fail domain with only 3 records
-		// is almost always a misconfigured test sender, not a
-		// reputation event worth paging on.
+		// Ignore small samples so a few failures cannot trigger an alert.
 		return
 	}
 
@@ -204,10 +198,7 @@ func (a *DMARCAlerter) EvaluateReport(ctx context.Context, report *dmarc.Aggrega
 		domain, severity, failRate, rate.TotalCount, a.cfg.WindowHours)
 
 	if a.notifier != nil {
-		// Notifier dispatch is best-effort; an error here (HTTP 500,
-		// signature mismatch, etc.) is logged but never bubbles up to
-		// the SMTP path. The webhook side already wraps the call in a
-		// fire-and-forget goroutine, so this Notify is fast.
+		// A notification failure is logged. The stored report is already accepted.
 		if err := a.notifier.Notify(ctx, severity, domain, msg); err != nil {
 			log.Printf("dmarc_alerter.notify_error: domain=%s severity=%s error=%v", domain, severity, err)
 		}

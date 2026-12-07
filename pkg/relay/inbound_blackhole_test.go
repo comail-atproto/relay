@@ -5,7 +5,7 @@ package relay
 import "testing"
 
 // The post-deploy smoke probe (cmd/smoke-test) sends to smoke-sink@<relay
-// domain>. Before chainlink #859 this hit the catch-all 550 "User unknown"
+// domain>. This used to hit the catch-all 550 "User unknown"
 // reject, so the queued probe bounced on every deploy. classifyRcpt must
 // now accept it as rcptBlackhole (accept + drop).
 func TestClassifyRcpt_SmokeSinkAccepted(t *testing.T) {

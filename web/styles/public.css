@@ -122,7 +122,7 @@ pre code { background: none; border: none; padding: 0; }
 	color: var(--accent);
 }
 
-/* Persistent header navbar (Chainlink #353). Rendered on
+/* Persistent header navbar. Rendered on
    every authenticated page (Account / Domains / Deliverability
    / Sign out) plus a right-aligned user chip. Replaces the
    ad-hoc "← Back to X" breadcrumbs that used to live in

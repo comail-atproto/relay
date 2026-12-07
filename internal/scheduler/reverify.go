@@ -99,10 +99,11 @@ func (s *Scheduler) RunOnce(ctx context.Context) error {
 	return nil
 }
 
-// reconcileOne evaluates a single attestation and persists its backoff state.
-// ProcessAttestation has already written status/failure_kind/last_error and
-// reconciled labels; this then computes the post-evaluation attempt_count and
-// next_check_at and writes them in one more atomic state update.
+// reconcileOne evaluates a single attestation and persists its verification and
+// backoff state. ProcessAttestation has already written status/failure_kind/last_error
+// and reconciled labels. This then computes the post-evaluation attempt_count and
+// next_check_at and writes them with status, failure_kind, and last_error in one
+// atomic state update.
 func (s *Scheduler) reconcileOne(ctx context.Context, att *store.Attestation, now time.Time) error {
 	outcome, reason, err := s.manager.ProcessAttestation(ctx, att)
 	if err != nil {

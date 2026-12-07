@@ -14,7 +14,7 @@ import (
 // dmarcReportInlineCRLF is the inline DMARC fixture with CRLF line endings —
 // the shape a message actually has after arriving over SMTP (the wire protocol
 // is CRLF). The raw `dmarcReportInline` const uses bare-LF (Go backtick
-// literal), which the SMTP-smuggling guard (chainlink #1372) correctly rejects;
+// literal), which the SMTP-smuggling guard correctly rejects;
 // real inbound mail never reaches processOperator with bare-LF, so the tests
 // feed the realistic CRLF form.
 var dmarcReportInlineCRLF = []byte(strings.ReplaceAll(dmarcReportInline, "\n", "\r\n"))

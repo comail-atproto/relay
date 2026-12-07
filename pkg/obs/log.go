@@ -1,16 +1,14 @@
-// Package obs configures observability for comail services. For now that
-// is structured logging: a JSON slog handler installed as the process
-// default, so every log line is field-queryable (Gitea #1457, epic #1454)
-// and ready for the log-aggregation step once that is unblocked.
+// Package obs configures observability for comail services. Structured
+// logging installs a JSON slog handler as the process default, so every
+// log line is field-queryable.
 //
-// Output goes to stderr → journald, where infra/nixos/log-alerts.nix scans
+// Output goes to stderr -> journald, where infra/nixos/log-alerts.nix scans
 // for `panic:` / `runtime error:` (runtime-emitted, unaffected here) and
 // case-insensitive `level=error`. slog's JSON handler emits
-// `"level":"ERROR"`, which that alerter already matches by design — so
-// adopting slog does not regress alerting.
+// `"level":"ERROR"`, which that alerter matches.
 //
 // Convention: log operational facts, never member PII. Do not put raw
-// email addresses or DIDs in attributes; prefer domain, message-id, or a
+// email addresses or DIDs in attributes. Prefer domain, message-id, or a
 // hash. See CONTRIBUTING.md.
 package obs
 
@@ -26,7 +24,7 @@ import (
 // stay quiet while debugging can turn verbosity up without a redeploy.
 func SetupLogging(service string) *slog.Logger {
 	// traceContextHandler stamps trace_id/span_id when a span is in context,
-	// so request logs correlate to Tempo traces (Gitea #1496).
+	// so request logs correlate to Tempo traces.
 	handler := traceContextHandler{slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{
 		Level: LevelFromEnv(),
 	})}

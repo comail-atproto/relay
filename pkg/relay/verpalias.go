@@ -2,30 +2,16 @@
 
 package relay
 
-// Alias forward-bounce VERP tokens (chainlink #1100 part 4/5).
+// When Relay forwards an alias with VERPSigner configured, it signs
+// the envelope sender with the alias ID.
 //
-// When the relay forwards mail for an email alias and a VERPSigner is
-// configured, the outbound envelope sender is a signed token bound to
-// the ALIAS ID:
+//     bounces+alias+<id-token>+<ts>+<tag>@<relayDomain>
 //
-//	bounces+alias+<id-token>+<ts>+<tag>@<relayDomain>
-//
-// The token deliberately rides the existing signed 4-field VERP format
-// (verpauth.go): field[0] is the fixed marker "alias" instead of a
-// member hash, field[1] is the alias id instead of a recipient hash,
-// and ts/tag are produced by the SAME verpTag HMAC. That means the
-// UNCHANGED production VERPSigner.ParseAndVerify gate authenticates
-// alias bounces exactly the way it authenticates member bounces (the
-// two-sided lesson from #1370/#1377), and the HMAC binds the alias id —
-// re-pointing a signed bounce at a different alias fails verification.
-//
-// The marker can never collide with the member token space: member
-// hashes are exactly 16 lowercase hex characters, and "alias" is
-// neither 16 characters nor hex.
-//
-// Privacy (chainlink #1081): the token carries ONLY the numeric alias
-// id — never the alias target address, the owner DID, or even a hash of
-// either — so a bounce Return-Path cannot become an address oracle.
+// The first field is the fixed alias marker. Member hashes are 16
+// lowercase hex characters, so the marker is distinct. ParseAndVerify
+// checks the same HMAC and binds the token to this alias. The token
+// contains the numeric alias ID. It omits the target address and
+// owner DID.
 
 import (
 	"fmt"
@@ -48,9 +34,7 @@ func aliasIDToken(aliasID int64) string {
 }
 
 // AliasReturnPath generates the signed VERP Return-Path for an alias
-// forward. The tag is computed by the same verpTag HMAC ParseAndVerify
-// checks, so the production verifier authenticates this token without
-// any format change for non-alias mail.
+// forward using the verpTag HMAC that ParseAndVerify checks.
 func (v *VERPSigner) AliasReturnPath(aliasID int64, relayDomain string) string {
 	idToken := aliasIDToken(aliasID)
 	ts := verpEncodeTimestamp(v.now())

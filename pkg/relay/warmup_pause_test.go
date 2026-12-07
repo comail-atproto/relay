@@ -10,7 +10,7 @@ import (
 	"github.com/comail-atproto/comail-relay/pkg/relaystore"
 )
 
-// TestWarmupSender_SendOne_SkipsPausedDomain pins the chainlink #419
+// TestWarmupSender_SendOne_SkipsPausedDomain pins the
 // gate: when domainPauseCheck reports paused=true, SendOne returns an
 // empty result with no error and does not touch the queue.
 func TestWarmupSender_SendOne_SkipsPausedDomain(t *testing.T) {
@@ -126,7 +126,7 @@ func TestWarmupSender_SendOne_NoPauseCheckerPreservesLegacyPath(t *testing.T) {
 	_, _ = w.SendOne(context.Background(), "did:plc:legacy", 0)
 }
 
-// --- chainlink #433 phase 1: send-test gate (warmup_eligible) ---------
+// --- send-test gate (warmup_eligible) ---------
 
 // TestWarmupSender_SendOne_SkipsIneligibleDomain pins the #433 phase 1
 // gate: when warmupEligibilityCheck reports eligible=false, SendOne

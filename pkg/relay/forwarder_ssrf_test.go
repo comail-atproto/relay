@@ -132,7 +132,7 @@ func TestForwarderSSRF_BlocksCGNAT_UpperEdge(t *testing.T) {
 // MAIN delivery queue — the member-submission path, not only the reply
 // forwarder — bounces an internal-IP MX. Without ssrfguard.DialControl on the
 // queue.go default dialer this fails: a member could point a recipient
-// domain's MX at 127.0.0.1 and pivot through the relay (chainlink #1371).
+// domain's MX at 127.0.0.1 and pivot through the relay.
 func TestNewQueueDefaultDialer_GuardsSSRF(t *testing.T) {
 	q := NewQueue(nil, QueueConfig{
 		LookupMX: fakeMX("127.0.0.1"),

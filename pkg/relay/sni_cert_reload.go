@@ -13,13 +13,9 @@ import (
 // certs (one per domain in PublicDomains) and must pick the right one
 // based on ClientHelloInfo.ServerName.
 //
-// Each underlying CertReloader independently polls its cert file's
-// mtime, so renewals on any single domain are picked up at the next
-// handshake without a process restart. Before this type existed, the
-// publicDomains path used a one-shot tls.LoadX509KeyPair + static map
-// at startup, so an ACME renewal kept the relay serving the previous
-// in-memory cert until the next systemd restart — the exact failure
-// chainlink #461 closes.
+// Each CertReloader checks its certificate and key files on a handshake.
+// Once both files can be loaded, the new pair replaces the cached one.
+// If a renewal leaves the pair unreadable, keep serving the previous pair.
 //
 // Concurrency: safe for concurrent handshakes. The reloader map is
 // built at construction time and never mutated thereafter, so reads

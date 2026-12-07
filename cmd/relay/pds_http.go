@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
@@ -139,15 +140,25 @@ func (h *submissionHandler) HandlePDSSubmission(w http.ResponseWriter, r *http.R
 		member, sharedSigner, alias := member, sharedSigner, false
 		if err != nil && sharedSigner && h.inboxAliasSenders != nil && !strings.EqualFold(address.Address[at+1:], "comail.at") {
 			// An Inbox member sends as an alias only on Inbox's answer, and Relay
-			// signs it only with the same DID's Builders domain keys.
+			// signs it only with keys scoped to the same DID and domain.
 			member, err = h.inboxAliasMember(ctx, input.ActorDID, address.Address)
 			sharedSigner, alias = false, err == nil
 		}
 		if err != nil {
 			return pdsUnsentOutcomes(input.Recipients, err), nil
 		}
-		// An alias leaves hosted false: it is signed with the member's own
-		// Builders domain, so it counts against that member's own limits and warming.
+		// Alias sends use the member's domain limits and warming.
+		if alias && h.inboxDomainSigning != nil {
+			claim, err := h.store.InboxDomainClaim(ctx, input.ActorDID, strings.ToLower(address.Address[at+1:]))
+			if err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return pdsUnsentOutcomes(input.Recipients, errInboxAliasSenderRefused), nil
+				}
+				return pdsUnsentOutcomes(input.Recipients, errInboxAliasSenderUnavailable), nil
+			}
+			accounting.inboxDomainClaim = claim
+			accounting.inboxSender = address.Address
+		}
 		accounting.hosted = hosted
 		plans := r.Header.Values("X-Comail-Inbox-Plan")
 		accounting.paidInboxPlan = hosted && len(plans) == 1 && (plans[0] == "pro" || plans[0] == "ultimate")
@@ -163,6 +174,9 @@ func (h *submissionHandler) HandlePDSSubmission(w http.ResponseWriter, r *http.R
 		}
 		actor := buildSendAuthMember(member, matched)
 		labelOwner := actor.DID
+		if accounting.inboxDomainClaim != "" {
+			labelOwner = h.cfg.PDSHostedDomainOwner
+		}
 		if sharedSigner {
 			first, err := h.store.InboxDeliverySender(ctx, actor.DID)
 			if err != nil {
@@ -184,6 +198,8 @@ func (h *submissionHandler) HandlePDSSubmission(w http.ResponseWriter, r *http.R
 				return h.queue.DeliverInboxPDS(ctx, entry)
 			}
 			if alias {
+				entry.InboxSigningClaim = accounting.inboxDomainClaim
+				entry.InboxSigningSelector = actor.DKIMKeys.Selector
 				return h.queue.DeliverInboxAliasPDS(ctx, entry)
 			}
 			return h.queue.DeliverPDS(ctx, entry)
@@ -277,7 +293,7 @@ func (h *submissionHandler) HandlePDSCapabilities(w http.ResponseWriter, r *http
 	w.Header().Set("Content-Type", "application/json")
 	// aliasSenders means only that the feature is on for an Inbox mailbox, and it
 	// is omitted while off. Inbox still decides each alias, and Relay still
-	// requires a Builders domain of the same DID.
+	// requires signing keys for the same DID and domain.
 	_ = json.NewEncoder(w).Encode(struct {
 		Version          int  `json:"version"`
 		NativeSubmission bool `json:"nativeSubmission"`

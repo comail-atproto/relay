@@ -48,7 +48,7 @@ type adminDeps struct {
 	operatorKeys    *relay.DKIMKeys
 	mailTemplates   *relay.MailTemplateSet
 	// verpSigner produces the authenticated VERP Return-Path for
-	// relay-originated warmup sends (chainlink #1370 C2 / #1087). Same
+	// relay-originated warmup sends. Same
 	// signer as the inbound verifier so warmup bounces round-trip.
 	verpSigner      *relay.VERPSigner
 	memberLookup    relay.MemberLookupFunc
@@ -85,6 +85,9 @@ type adminDeps struct {
 	// memberSafetyPolicyCheck is the production-composed account, label, and
 	// live sender-domain authorization gate shared with queue release.
 	memberSafetyPolicyCheck func(context.Context, string, string) error
+
+	inboxDomainProvisionToken      string
+	inboxDomainProvisionAuthorizer func(context.Context, string, string, string) error
 }
 
 // setupAdminServer wires the admin API + UI + mux + listener goroutine.
@@ -101,6 +104,11 @@ func setupAdminServer(deps adminDeps) (*http.Server, *admin.API, *http.ServeMux,
 
 	// Start admin API (includes /metrics endpoint)
 	adminAPI := admin.NewComplete(store, cfg.AdminToken, cfg.Domain, deps.labelChecker, deps.spfChecker)
+	adminAPI.SetInboxDomainProvisionToken(deps.inboxDomainProvisionToken)
+	adminAPI.SetInboxDomainProvisionAuthorizer(deps.inboxDomainProvisionAuthorizer)
+	if metrics != nil {
+		adminAPI.SetInboxDomainSigningMetric(metrics.InboxDomainSigning)
+	}
 	adminAPI.SetDeliveryReviewQueue(deps.queue)
 	adminAPI.SetAccountsOrigin(cfg.BuildConsoleBaseURL)
 	configureConsoleDomainPolicy(adminAPI, cfg, deps.labelChecker, deps.didResolver)
@@ -231,7 +239,7 @@ func setupAdminServer(deps adminDeps) (*http.Server, *admin.API, *http.ServeMux,
 	}
 
 	// Optional high-severity test-page channel for the operator dashboard's
-	// "Send test page" button (chainlink #1174). Independent of opMailer:
+	// "Send test page" button. Independent of opMailer:
 	// it uses the configured alert topic and bearer token. The button is
 	// hidden when either the topic URL or token is empty.
 	if ntfyToken := os.Getenv("NTFY_ATMOS_TOKEN"); ntfyToken != "" && cfg.AlertNtfyTopicURL != "" {
@@ -300,7 +308,7 @@ func setupAdminServer(deps adminDeps) (*http.Server, *admin.API, *http.ServeMux,
 			InsertMessage: func(ctx context.Context, did, from, to, msgID string) (int64, error) {
 				// This callback is wired only for relay-originated mail —
 				// per-member warmup sends and dashboard test-sends. Both
-				// are tagged is_test=1 (chainlink #910) so they're excluded
+				// are tagged is_test=1 so they're excluded
 				// from every reputation/stats read site. Real member
 				// submissions go through cmd/relay/submission.go, which
 				// leaves IsTest at its false default.
@@ -319,14 +327,14 @@ func setupAdminServer(deps adminDeps) (*http.Server, *admin.API, *http.ServeMux,
 					log.Printf("warmup.send_count_increment_error: did=%s error=%v", did, err)
 				}
 			},
-			// Pause gate (chainlink #419). Warmup sends skip silently when the
+			// Pause gate. Warmup sends skip silently when the
 			// domain is manually paused or the active domain-pause evaluator
 			// writes a reputation pause.
 			DomainPauseCheck: func(ctx context.Context, domain string) (bool, string, error) {
 				_, reason, paused, err := store.GetDomainPauseInfo(ctx, domain)
 				return paused, reason, err
 			},
-			// Send-test gate (chainlink #433). New enrollments default to
+			// Send-test gate. New enrollments default to
 			// warmup_eligible=0; operators can flip manually, and recorded
 			// receiver evidence auto-flips at the DKIM-pass threshold.
 			WarmupEligibilityCheck: func(ctx context.Context, domain string) (bool, error) {
@@ -339,7 +347,7 @@ func setupAdminServer(deps adminDeps) (*http.Server, *admin.API, *http.ServeMux,
 		adminAPI.SetWarmupSender(ws)
 		log.Printf("warmup.enabled: seed_count=%d owned_sender_domains=%v", len(configuredSeeds), deps.warmupOwnedSenderDomains)
 
-		// Shared-platform batch cadence (chainlink #569a): keeps the operator
+		// Shared-platform batch cadence: keeps the operator
 		// DKIM domain reputation warm by firing one SendOperatorBatch every
 		// OPWARMUP_INTERVAL (default 6h) to the active seed addresses. The
 		// batch lane bypasses the pause/eligibility gates — those protect
@@ -399,35 +407,15 @@ func setupAdminServer(deps adminDeps) (*http.Server, *admin.API, *http.ServeMux,
 	adminMux := http.NewServeMux()
 	adminTokens := []string{cfg.AdminToken, cfg.AdminTokenPrev}
 	operatorVerifier := deps.sessionVerifier
-	// Sentinel inspection + mutation endpoints. Mounted on the
-	// private-only admin mux. PR-C added the CSRF-protected POSTs
-	// (override / escalate / ack); the GET-only inspection routes from
-	// PR-A still sit alongside them under the same /admin/sentinel/*
-	// prefix.
-	//
-	// The specific routes (alerts, csrf-token, alerts/{id}/ack) are
-	// registered BEFORE the prefix catch-all so they dispatch to the
-	// dedicated handlers rather than the DID-lookup fallback. Go's
-	// http.ServeMux pattern matcher prefers the more specific pattern,
-	// but the prefix mount ("/admin/sentinel/") is ambiguous with
-	// "/admin/sentinel/alerts" — explicit ordering keeps the intent
-	// readable.
-	// GET inspection routes are dashboard reads — bearer-gate them like the
-	// rest of the HTML operator surface.
-	// The mutation routes below keep their double-submit CSRF posture
-	// (browser HTMX, cookie-less) and also use the identity-aware dashboard
-	// gate so server-side role checks have a signed principal to authorize.
+	// Sentinel's browser routes are on the private listener. These handlers
+	// verify the signed Operator session so they can check the caller's role.
+	// ServeMux chooses the dedicated alert and CSRF routes over the fallback.
 	adminMux.Handle("/admin/sentinel/csrf-token", requireDashboardAuthWithIdentity(operatorVerifier, store, deps.sessionIssuer, metrics, sentinelCSRFTokenHandler()))
 	adminMux.Handle("/admin/sentinel/alerts", requireDashboardAuthWithIdentity(operatorVerifier, store, deps.sessionIssuer, metrics, sentinelAlertsAdminHandler(store)))
-	// Mutation routes wrap their handlers in the double-submit CSRF
-	// middleware. Each registers its own literal pattern so the
-	// ServeMux match is unambiguous against the /admin/sentinel/
-	// prefix catch-all. The handler does its own path parsing for
-	// the {did} / {id} segment since http.ServeMux's path patterns
-	// don't help when the variable is in the middle.
+	// Mutation handlers also check a double-submit CSRF token. The
+	// subroute handlers read the alert ID or DID from the path.
 	adminMux.Handle("/admin/sentinel/alerts/", requireDashboardAuthWithIdentity(operatorVerifier, store, deps.sessionIssuer, metrics, requireSentinelCSRF(sentinelAlertAckHandler(store))))
 	adminMux.Handle("/admin/sentinel/", requireDashboardAuthWithIdentity(operatorVerifier, store, deps.sessionIssuer, metrics, requireSentinelCSRF(sentinelDIDMutationRouter(store, deps.sentinel, sentinelAdminHandler(store, deps.sentinel)))))
-	// Bare /admin/sentinel is the GET dashboard read — bearer-gate it (M6).
 	adminMux.Handle("/admin/sentinel", requireDashboardAuthWithIdentity(operatorVerifier, store, deps.sessionIssuer, metrics, sentinelAdminHandler(store, deps.sentinel)))
 	// Signed operator inspection and bearer override APIs remain local.
 	relayFlagSnap := func() []featureflags.Resolution {
@@ -461,7 +449,7 @@ func setupAdminServer(deps adminDeps) (*http.Server, *admin.API, *http.ServeMux,
 		}
 	})
 
-	// Admin loopback listener (chainlink #1082). When configured, serve the
+	// Admin loopback listener. When configured, serve the
 	// SAME admin mux on a loopback address so a reverse proxy can proxy
 	// /ui/* to it — this is the private network reachability path for the
 	// dashboard. Auth is the operator atproto-session cookie checked by the
@@ -603,36 +591,20 @@ func requireDashboardAuth(tokens []string, next http.Handler) http.Handler {
 	})
 }
 
-// requireDashboardAuthWithIdentity wraps a dashboard handler with the operator's
-// atproto-OAuth session — the SOLE operator login path (chainlink #1266). A
-// request is granted iff it carries a valid operator-session cookie
-// (HMAC-signed, unexpired, UA-bound, FlowOperator) for a DID that is CURRENTLY
-// an operator (role looked up per-request, so revocation takes effect on the
-// next request). Everything else is denied: a browser navigation →
-// /operator/login, otherwise 401. Inert (deny-all) when verifier or store is nil.
+// requireDashboardAuthWithIdentity checks the operator OAuth session and
+// current operator role on every dashboard request. The cookie must be
+// valid for the request's user agent and the operator flow. A missing verifier
+// or store denies access.
 //
-// issuer + metrics drive the access-observability + sliding-refresh additions
-// (chainlink #1816) WITHOUT weakening authorization:
-//   - When a request passes BOTH Verify AND the operator-role check, and the
-//     ticket is past HALF its lifetime, RefreshOperatorSession re-mints a fresh
-//     FlowOperator cookie bound to the SAME did+ua. The re-mint runs only AFTER
-//     authorization has already succeeded — it never grants a session to a DID
-//     that did not pass Verify + OperatorRole.
-//   - metrics.OperatorPortalAccess is incremented on each granted / refreshed /
-//     denied outcome (nil-safe). did is intentionally NOT a label (PII +
-//     cardinality); the structured operator.dashboard.access log line carries
-//     did_hash for correlation.
+// Only an authorized session can renew after half its lifetime. Browser
+// navigation without access goes to /operator/login. Other requests get 401.
+// Access metrics have no DID label. The structured access log uses a DID hash.
 //
-// The private network gate stays in front (defense in depth), and the
-// /admin/dev/* + flags/newsletter machine APIs keep their own bearer auth —
-// this gate governs only the human dashboard surface. The former
-// Tailscale-User-Login allowlist and dashboard bearer-token paths were removed
-// here: atproto is now the single front door (chainlink #1266).
+// The private network gate runs before this handler. The machine APIs keep
+// their own bearer credentials.
 func requireDashboardAuthWithIdentity(verifier *sessions.Verifier, store *relaystore.Store, issuer *sessions.Issuer, metrics *relay.Metrics, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Operator atproto-OAuth session — the only grant. On any miss (no
-		// cookie, bad signature/expiry/UA, lookup error, or a DID that is no
-		// longer an operator) the request is denied.
+		// Verify the browser session before checking the current role.
 		if verifier != nil && store != nil {
 			c, err := r.Cookie(sessions.OperatorCookieName)
 			if err != nil || c == nil {
@@ -646,10 +618,7 @@ func requireDashboardAuthWithIdentity(verifier *sessions.Verifier, store *relays
 			}
 			v, verr := verifier.Verify(ticket, r.UserAgent(), sessions.FlowOperator)
 			if verr != nil {
-				// Verify distinguishes ua-mismatch / expired / bad-signature /
-				// flow-mismatch via its error text — surface that text so the
-				// deny log identifies which arm fired (the "re-auth every
-				// tab" diagnostic, chainlink #1816).
+				// Keep the verification reason for the access log.
 				denyDashboard(w, r, "verify-failed", metrics, verr.Error())
 				return
 			}
@@ -662,13 +631,7 @@ func requireDashboardAuthWithIdentity(verifier *sessions.Verifier, store *relays
 				denyDashboard(w, r, "not-operator", metrics, "")
 				return
 			}
-			// Authorization PASSED — the request is granted. Sliding refresh
-			// (chainlink #1816): when the ticket is past half its lifetime,
-			// re-mint a fresh FlowOperator cookie so active use never expires.
-			// This runs ONLY after Verify + OperatorRole succeeded; it cannot
-			// grant a session to a DID that did not already pass both. A zero
-			// ExpiresAt (should not happen with the current issuer, but the
-			// gate stays fail-safe) means "unknown expiry → don't slide".
+			// Renew only after both checks pass, and only with a known expiry.
 			refreshed := false
 			if issuer != nil && !v.ExpiresAt.IsZero() && time.Until(v.ExpiresAt) < operatorTicketHalfLife() {
 				sessions.RefreshOperatorSession(w, issuer, v.DID, r.UserAgent())
@@ -680,29 +643,18 @@ func requireDashboardAuthWithIdentity(verifier *sessions.Verifier, store *relays
 			if metrics != nil {
 				metrics.OperatorPortalAccess.WithLabelValues("granted").Inc()
 			}
-			// Structured success log the Grafana logs panel can query. did is
-			// hashed (loghash.ForLog, 16-hex SHA-256 prefix) so a log file
-			// leak cannot deanonymise the operator; "source=atproto" pins the
-			// single front door; "refreshed" tracks sliding-refresh health.
+			// Use the same DID hash as other operator access logs.
 			log.Printf("operator.dashboard.access: did_hash=%s source=%s refreshed=%t",
 				loghash.ForLog(v.DID), "atproto", refreshed)
 			next.ServeHTTP(w, admincontrol.WithOperatorIdentity(r, admincontrol.OperatorIdentity{DID: v.DID, Role: role, Source: admincontrol.IdentitySourceAtproto}))
 			return
 		}
-		// nil verifier/store → deny-all. There's no cookie to read and no DID
-		// to hash, so the reason is the inert-config case (logged once at
-		// startup; the gate fails closed here).
+		// A missing verifier or role store denies access.
 		denyDashboard(w, r, "no-cookie", metrics, "")
 	})
 }
 
-// operatorTicketHalfLife is the sliding-refresh threshold (chainlink #1816):
-// once less than this long remains on the ticket's exp, the gate re-mints an
-// already-authenticated session. Half the operator TTL keeps the math readable
-// and bounds the worst-case staleness of a refreshed cookie to half a session.
-// Defined as a helper (not a const) because operatorTicketTTL is non-const
-// (it derives from a time.Duration expression); a const would force a
-// conversion at every call site.
+// operatorTicketHalfLife is the time remaining when a valid session can renew.
 func operatorTicketHalfLife() time.Duration {
 	return sessions.OperatorTicketTTL / 2
 }
@@ -710,14 +662,13 @@ func operatorTicketHalfLife() time.Duration {
 // denyDashboard rejects an unauthenticated admin request. A browser navigation
 // (GET + Accept: text/html) is redirected to the operator sign-in page so a
 // logged-out operator lands on a sign-in screen rather than a bare 401
-// ("logged out → nothing of the dashboard; signed in → the full view",
-// chainlink #1252). API / machine callers (anything else — POST, JSON, no
+// Signed-out operators cannot see the dashboard. API and machine callers (POST, JSON, no
 // text/html Accept) still get a 401, so bearer clients are unaffected.
 //
 // reason is one of: "no-cookie", "empty-cookie", "verify-failed",
 // "role-lookup-error", "not-operator". It is logged (with a hashed did when
 // known and a hashed User-Agent) to give operators the diagnostic for the
-// "re-auth every tab" symptom (chainlink #1816) WITHOUT leaking PII: never the
+// "re-auth every tab" symptom WITHOUT leaking PII: never the
 // raw cookie value, never the raw DID, never the raw UA. errDetail (when
 // non-empty) is folded into the verify-failed / role-lookup-error log so the
 // specific arm (ua-mismatch / expired / bad-signature / flow-mismatch / store

@@ -425,10 +425,10 @@ func (s *Store) ListDMARCReports(ctx context.Context, f DMARCReportFilter) ([]DM
 		args = append(args, formatTime(f.Until))
 	}
 
-	// Per-report aggregates via LEFT JOIN so the list shows real
-	// record/message/pass counts instead of 0 — the list intentionally does
-	// NOT load full Records. Use aligned authentication outcomes, matching
-	// dmarcReportToRow's detail computation.
+	// Compute per-report record, message, and pass counts via LEFT JOIN
+	// because the list query does not load full Records. Pass counts use
+	// aligned authentication outcomes (dkim_result = 'pass' or
+	// spf_result = 'pass'), matching dmarcReportToRow's detail computation.
 	q := `SELECT r.id, r.inbound_id, r.report_id, r.org_name, r.reporter_email,
 	             r.date_begin, r.date_end, r.domain, r.policy, r.adkim, r.aspf, r.ingested_at,
 	             COUNT(rec.id) AS record_count,

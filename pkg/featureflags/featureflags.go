@@ -237,7 +237,7 @@ func IsDIDOnly(key string) bool {
 	return false
 }
 
-// Registry enumerates known flags and their consumers for the admin viewer.
+// Registry enumerates known flags and their consumers for runtime validation and admin reporting.
 // EnvVar must use EnvPrefix and lowercase to Key after the prefix is removed.
 var Registry = []Flag{
 	{
@@ -282,8 +282,8 @@ type Resolution struct {
 	Override bool `json:"override,omitempty"`
 }
 
-// Snapshot reports base values without targeting. Use SnapshotWithTargeting
-// when the report must include rollout configuration.
+// Snapshot reports base values for flags consumed by bin without targeting.
+// Use SnapshotWithTargeting when the report must include rollout configuration.
 func Snapshot(bin Binary, f Features) []Resolution {
 	return SnapshotWithTargeting(bin, f, nil)
 }

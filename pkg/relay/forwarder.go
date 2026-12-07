@@ -30,18 +30,12 @@ import (
 // limit reduces the damage window of any forwarding loop.
 const forwardMaxHops = 25
 
-// atmosForwardedHeader is the header name stamped on every forwarded
-// message and checked on inbound messages to detect self-loops. A
-// message that already carries this header was previously forwarded by
-// this relay and should not be forwarded again.
+// atmosForwardedHeader carries the marker that identifies a message
+// already forwarded by this relay for the same recipient.
 const atmosForwardedHeader = "X-Atmos-Forwarded"
 
-// forwardMarkerPayload is the fixed prefix of the loop-marker HMAC input. The
-// marker value is hashField(payload‖recipient) under the SRS secret, so only
-// this relay can produce it and it is bound to the recipient. An attacker
-// cannot compute a value that validates for a given recipient, so a forged
-// X-Atmos-Forwarded header is ignored instead of forcing a false-positive
-// loop rejection of the sender's own mail (chainlink #1373 review).
+// forwardMarkerPayload separates the forwarding marker from other uses of
+// the SRS signing key. The signature also binds the recipient.
 const forwardMarkerPayload = "atmos-forward-loop-marker-v1"
 
 // loopMarker returns this relay's unforgeable, recipient-bound loop marker
@@ -71,32 +65,14 @@ func NewForwarder(srs *SRSRewriter, relayDomain string) *Forwarder {
 	return &Forwarder{srs: srs, relayDomain: relayDomain, deliver: deliverMessage}
 }
 
-// Forward rewrites the envelope sender via SRS and delivers `data` to `to`.
-// Returns nil on 2xx SMTP response; any other outcome (5xx hard, 4xx soft,
-// connection failure, DNS failure) yields an error whose text includes the
-// upstream code so the inbound session can translate it to a matching
-// SMTP response for the originating MTA.
+// Forward delivers `data` to `to`. It uses SRS for a nonempty `origFrom`
+// that has not already been rewritten. The new envelope sender lets the
+// receiver check SPF against the relay's domain. DMARC can still pass when
+// the original DKIM signature verifies and aligns with the From header.
 //
-// `origFrom` is the envelope sender from the inbound MAIL FROM command —
-// i.e. the Gmail (or other) MTA's Return-Path. It MUST NOT be passed
-// through unmodified: SPF at the receiving MTA would check our IP against
-// the original sender's SPF (which we're not in) and fail. SRS rewrites
-// the envelope sender to an address under the relay's own domain, so SPF
-// aligns with the relay's SPF record. DMARC still passes via DKIM
-// alignment inherited from the original signer.
-//
-// Loop detection: Forward inspects the message headers for:
-//  1. X-Atmos-Forwarded: — if present, the message was already forwarded by
-//     this relay; forwarding again would form a self-loop.
-//  2. Received: count > forwardMaxHops — if the message already has more
-//     than forwardMaxHops Received: headers, it has traversed an
-//     abnormally long MTA chain; forwarding it further is refused to
-//     break any loop.
-//
-// On success, Forward prepends a Received: trace header and stamps an
-// X-Atmos-Forwarded: header on the delivered message so downstream relay
-// hops (including this one, if the message circles back) can detect the
-// loop.
+// Forward checks the hop count and the relay's signed loop marker before
+// sending. It adds a Received header and, when configured, a new marker.
+// Delivery errors let the inbound session report failure to the sender.
 func (f *Forwarder) Forward(ctx context.Context, origFrom, to string, data []byte) error {
 	marker, err := f.checkLoops(to, data)
 	if err != nil {
@@ -138,16 +114,10 @@ func (f *Forwarder) Forward(ctx context.Context, origFrom, to string, data []byt
 	return f.send(ctx, marker, rewritten, to, data)
 }
 
-// ForwardWithEnvelopeSender delivers `data` to `to` exactly like Forward,
-// except the envelope sender is used VERBATIM — no SRS rewrite. The alias
-// forward path (chainlink #1100 part 4/5) uses this to set a signed alias
-// VERP token as the Return-Path so bounces of the forward attribute back
-// to the alias id. The caller is responsible for supplying an address
-// under a domain whose SPF covers this relay (AliasReturnPath does: it is
-// always at the relay's own domain).
-//
-// All of Forward's guards still apply: the unforgeable loop marker, the
-// hop-count cap, and the CR/LF envelope checks.
+// ForwardWithEnvelopeSender uses the supplied SMTP envelope sender.
+// Alias forwarding uses it to attribute bounces to the alias. The caller
+// supplies an address whose domain authorizes this relay in SPF. The same
+// loop, hop-count and envelope checks apply.
 func (f *Forwarder) ForwardWithEnvelopeSender(ctx context.Context, envelopeSender, to string, data []byte) error {
 	marker, err := f.checkLoops(to, data)
 	if err != nil {
@@ -156,19 +126,9 @@ func (f *Forwarder) ForwardWithEnvelopeSender(ctx context.Context, envelopeSende
 	return f.send(ctx, marker, envelopeSender, to, data)
 }
 
-// checkLoops runs the loop guards shared by Forward and
-// ForwardWithEnvelopeSender, and returns the recipient-bound marker value
-// ("" when no SRS key is configured) so the sender can stamp it without
-// recomputing.
-//
-// M1: self-loop detection via the UNFORGEABLE X-Atmos-Forwarded marker.
-// The marker value is an HMAC keyed by the relay's SRS secret and bound
-// to the recipient, so only this relay can produce it. We refuse to
-// re-forward ONLY when the header carries our valid marker for this
-// recipient — i.e. a message we previously forwarded that has circled
-// back. A header value an external sender invents cannot match, so it is
-// ignored rather than forcing a false-positive drop of the sender's own
-// mail (chainlink #1373 review). hmac.Equal is constant-time.
+// checkLoops checks the hop count and returns the marker for this recipient.
+// It treats a message as already forwarded only when its existing marker
+// matches. Without an SRS key, it still checks the hop count.
 func (f *Forwarder) checkLoops(to string, data []byte) (string, error) {
 	marker := f.loopMarker(to)
 	if marker != "" {

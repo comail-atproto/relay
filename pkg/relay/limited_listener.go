@@ -14,7 +14,7 @@ import (
 // the semaphore.
 //
 // This provides the MaxConnections bound that the go-smtp library does not
-// expose natively (chainlink #1080 / issue #1373 L2).
+// expose natively.
 type limitedListener struct {
 	net.Listener
 	sem  chan struct{}

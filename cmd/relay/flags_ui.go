@@ -2,21 +2,13 @@
 
 package main
 
-// Browser flip controls for the /admin/flags page (chainlink #888).
+// The browser form posts to /admin/flags/ui/override. The cookie-authenticated
+// route checks an allowed Origin or Referer and the HTMX request header.
+// The separate /admin/flags/override API requires bearer authentication.
 //
-// POST /admin/flags/ui/override is the browser-originated counterpart to the
-// bearer-authed POST/DELETE /admin/flags/override API. It exists separately
-// because the bearer endpoint deliberately rejects cookie auth; a browser
-// form instead rides the portal's established CSRF posture: this route is
-// wrapped (in admin.go) with admincontrol.RequireCSRF(cfg.AdminOrigins,
-// {RequireHTMX:true}), so a state-changing request must carry an allowed
-// Origin/Referer AND the HX-Request header that only same-origin HTMX sets.
-//
-// It funnels through the SAME persist helpers as the bearer API
-// (persistSetOverride / persistDeleteOverride), so validation, the
-// oauth_encryption guard, the audit log, TTL, atomic write, and env-bool-wins
-// all hold identically. On success it re-renders the flags content fragment
-// for HTMX to swap in, so the operator immediately sees the new state.
+// Both routes use the same persistence helpers, flag validation, audit write,
+// and atomic file replacement. Environment boolean settings take precedence.
+// Successful browser writes return the updated flags fragment for HTMX.
 
 import (
 	"fmt"
@@ -30,15 +22,9 @@ import (
 	"github.com/comail-atproto/comail-relay/pkg/featureflags"
 )
 
-// uiOverrideTTLOptions maps the fixed form-select values accepted by the UI to
-// their durations. A zero duration means no expiry (until-cleared). Arbitrary
-// values outside this allowlist are rejected with a 400 to prevent an operator
-// from accidentally writing overrides with unexpected lifetimes.
-//
-// Persistent ("until-cleared") is the DEFAULT (chainlink #1395): an operator
-// flip persists with no expiry unless a finite duration is explicitly chosen.
-// The 24h/7d/30d options are the opt-in finite lifetimes (still capped at
-// maxOverrideTTL); until-cleared is unbounded.
+// uiOverrideTTLOptions lists the browser's accepted lifetimes. The default
+// persists until cleared. The finite choices are 24h, 7d and 30d. Other values
+// return HTTP 400. The bearer API has its own lifetime cap.
 var uiOverrideTTLOptions = map[string]time.Duration{
 	"until-cleared": 0, // zero => no expiry (the default)
 	"24h":           24 * time.Hour,
@@ -180,7 +166,7 @@ func applyFlagOverride(overridesPath, auditPath string, relaySnap func() []featu
 		}
 		ov = &o
 	case "dids", "add-dids":
-		// Per-DID enablement (chainlink #1024): the flag resolves ON only
+		// Per-DID enablement: the flag resolves ON only
 		// for the listed subject DIDs, evaluated at request time against the
 		// OpenFeature targeting key. Lets an operator turn a Dynamic flag on
 		// for just themselves (or a small cohort) live, no deploy.

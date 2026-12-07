@@ -227,7 +227,7 @@ func TestWarmingLimitsForPolicy_ComposesSkipWarmingAndMultiplier(t *testing.T) {
 	}
 }
 
-// --- WarmingTotalDays / WarmingDay (chainlink #849) ---
+// --- WarmingTotalDays / WarmingDay ---
 
 func TestWarmingTotalDays_DefaultIs14(t *testing.T) {
 	if got := WarmingTotalDays(DefaultWarmingConfig()); got != 14 {
@@ -312,7 +312,7 @@ func TestWarmingDay_ConsistentWithMemberTier(t *testing.T) {
 }
 
 // TierAtLeast orders warming < ramping < warmed for the advance-only override
-// guard (chainlink #1224): an override at or above the natural tier is allowed
+// guard: an override at or above the natural tier is allowed
 // (advance/hold); below it (demotion) is not.
 func TestTierAtLeast(t *testing.T) {
 	cases := []struct {

@@ -34,31 +34,13 @@ const (
 	MinHardBouncesForPause         = int64(3)
 )
 
-// DomainPauseEvaluator is the chainlink #419 + #580 auto-trigger. A
-// periodic background loop that iterates every active member domain,
-// computes the per-domain bounce rate AND FBL complaint rate over a
-// rolling window, and calls Store.PauseDomain when either signal
-// breaches the configured threshold.
+// DomainPauseEvaluator checks active domains over a rolling window. It
+// checks bounces first, then feedback-loop complaints. The first threshold
+// reached supplies the pause reason shown to the operator.
 //
-// Why a periodic check (vs. inline on every bounce): the DSN inbound
-// path (cmd/relay/inbound.go) only exposes memberDID + recipient, not
-// the sender domain that originally sent the bouncing message.
-// Plumbing sender_domain through the bounce path is invasive and
-// brittle. A periodic per-domain evaluation reads the existing
-// messages + feedback_events tables (both already carry message_id
-// linking back to from_addr) without touching the bounce-recording
-// flow at all.
-//
-// Pairs with the manual pause infrastructure from the #419 foundation
-// PR (#601): Store.PauseDomain / UnpauseDomain / GetDomainPauseInfo
-// + the WarmupSender pause gate. This evaluator is what actually
-// pulls the trigger when reputation deteriorates.
-//
-// Bounce + complaint are evaluated in series within a single tick:
-// bounce first (cheaper query, historically the dominant signal),
-// complaint second. The first metric to breach wins — the pause
-// reason names which metric tripped so the operator UI can show
-// "auto-pause: bounce rate ..." or "auto-pause: complaint rate ...".
+// The inbound DSN path has the member DID and recipient. This evaluator joins
+// message and feedback rows by message ID to recover the sending domain. The
+// persisted pause also applies to the warmup sender.
 type DomainPauseEvaluator struct {
 	store                 pauseEvaluatorStore
 	bounceThreshold       float64 // bounce rate that triggers pause (e.g. 0.05)
@@ -101,17 +83,16 @@ func (noopReputationMetrics) SetDomainBounceRate(string, float64)    {}
 func (noopReputationMetrics) SetDomainComplaintRate(string, float64) {}
 
 // DomainPauseConfig configures the evaluator. Empty/zero fields fall
-// back to sensible defaults that match the conservative thresholds in
-// chainlink #419 + #580 (5% bounce rate, 0.08% complaint rate, 10
-// message minimum, 24-hour window, 15-minute check cadence).
+// back to the defaults of 5% bounces and 0.08% complaints, with at least
+// 10 messages in a 24-hour window and a check every 15 minutes.
 type DomainPauseConfig struct {
 	Store              pauseEvaluatorStore
 	BounceThreshold    float64 // default DefaultBounceRateThreshold
 	ComplaintThreshold float64 // default DefaultComplaintRateThreshold
 	// ComplaintThresholdFor, if non-nil, is consulted per (memberDID, domain)
 	// to derive a tier-aware threshold. Returning 0 means "use the default".
-	// Wires up to plan tiers once parent chainlink #550 lands the
-	// WarmingConfigByPlan / per-member plan column work; until then,
+	// Plan-specific thresholds can use WarmingConfigByPlan and the
+	// per-member plan column when those are available. Until then,
 	// production leaves this nil and the default applies to every domain.
 	ComplaintThresholdFor func(memberDID, domain string) float64
 	MinSends              int64         // default 10
@@ -170,7 +151,7 @@ func NewDomainPauseEvaluator(cfg DomainPauseConfig) *DomainPauseEvaluator {
 // (not after a one-interval delay) so a relay restart picks up any
 // already-bad domains within seconds.
 //
-// Wrapped in GoSafe (chainlink #602): a panic inside the loop —
+// Wrapped in GoSafe: a panic inside the loop —
 // poisoned store row, regression in relaystore, nil deref in a
 // metrics implementation — must not propagate to the runtime and
 // crash the entire relay process. GoSafe recovers, logs, and counts
@@ -264,7 +245,7 @@ func (e *DomainPauseEvaluator) evaluateDomain(ctx context.Context, memberDID, pl
 	// reporting the actual rate; complaint enforcement remains independent.
 	if bounced >= MinHardBouncesForPause && bounceRate >= bounceThreshold {
 		// Reason string carries plan + applied threshold so the admin
-		// UI can show which tier tripped (chainlink #535 acceptance).
+		// UI can show which tier tripped.
 		// Empty plan rendered as "unknown" so the operator immediately
 		// sees the misconfigured-row case.
 		planLabel := plan
@@ -310,9 +291,8 @@ func (e *DomainPauseEvaluator) evaluateDomain(ctx context.Context, memberDID, pl
 // complaintThresholdForDomain returns the complaint-rate threshold
 // applicable to (memberDID, domain). When the optional resolver is
 // configured AND returns a positive value, that override wins;
-// otherwise the evaluator's default threshold is used. Plumbed this
-// way so parent chainlink #550 (per-plan warming) can wire in a
-// per-member-plan lookup without re-touching the evaluator.
+// otherwise the evaluator uses its default threshold. This lets callers
+// add a per-member plan lookup without changing the evaluator.
 func (e *DomainPauseEvaluator) complaintThresholdForDomain(memberDID, domain string) float64 {
 	if e.complaintThresholdFor == nil {
 		return e.complaintThreshold

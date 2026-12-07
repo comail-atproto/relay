@@ -2,8 +2,7 @@
 
 package relay
 
-// Tests for the attestation-drift reconciler (chainlink #431 / gitea
-// #1411): the periodic detection job that sweeps active member_domains
+// Tests for the attestation drift reconciler (Gitea #1411). The job sweeps active member_domains
 // and flags any whose DID has no effective verified-mail-operator label
 // from the labeler — the drifter.example / self.surf drift class, where a
 // member lands status=active with no labeler attestation row. Detection

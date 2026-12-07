@@ -148,6 +148,7 @@ func (m *recordingMetrics) RecordRejected(r string) {
 }
 func (m *recordingMetrics) RecordFBLRecipientResolution(string) {}
 func (m *recordingMetrics) RecordSuppression(string)            {}
+func (m *recordingMetrics) RecordInboxRecipientLookup(string)   {}
 func (m *recordingMetrics) rejectedCount(reason string) int {
 	m.mu.Lock()
 	defer m.mu.Unlock()

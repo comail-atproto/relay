@@ -12,7 +12,7 @@ import (
 // Close twice from a single goroutine does not panic. The comment on
 // Close already promises "Safe to call multiple times"; this pins it.
 //
-// Regression test for chainlink #593 (Gitea epic #854): two shutdown
+// Regression test from Gitea #854. Two shutdown
 // paths can call Close on the same limiter — the second call previously
 // panicked with "close of closed channel".
 func TestInboundRateLimiter_CloseIdempotent_Sequential(t *testing.T) {

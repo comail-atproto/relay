@@ -241,14 +241,14 @@ type DualDomainSigner struct {
 	requireOperator bool
 }
 
-// NewDualDomainSigner constructs a dual-domain signer. Pass nil for
-// operatorKeys to fall back to single-domain signing (useful for tests and
-// local dev where the operator key hasn't been provisioned yet).
+// NewDualDomainSigner constructs a dual-domain signer. If operatorKeys is nil
+// or operatorDomain is empty, it falls back to single-domain signing (useful
+// for tests and local dev where the operator key hasn't been provisioned yet).
 //
-// This is the lenient constructor: a nil operator silently degrades to
-// member-only signing. Production code paths that always provision operator
-// keys should use NewDualDomainSignerStrict so a missing operator key fails
-// closed rather than silently shipping under-signed mail.
+// This is the lenient constructor: a missing operator configuration silently
+// degrades to member-only signing. Production code paths that always provision
+// operator keys should use NewDualDomainSignerStrict so a missing operator key
+// or domain fails closed rather than silently shipping under-signed mail.
 func NewDualDomainSigner(memberKeys, operatorKeys *DKIMKeys, memberDomain, operatorDomain string) *DualDomainSigner {
 	s := &DualDomainSigner{
 		primary: NewDKIMSigner(memberKeys, memberDomain),
@@ -259,12 +259,13 @@ func NewDualDomainSigner(memberKeys, operatorKeys *DKIMKeys, memberDomain, opera
 	return s
 }
 
-// NewDualDomainSignerStrict is like NewDualDomainSigner but encodes the intent
-// that a full dual-domain (four-signature) message is required. If operatorKeys
-// is nil, the returned signer's Sign returns an error rather than silently
-// degrading to a member-only signature. Use this on the production submission
-// path, where operator keys are always loaded (fail-fast at boot) and a missing
-// operator signature is a defect, not a graceful-degradation case.
+// NewDualDomainSignerStrict is like NewDualDomainSigner but requires a full
+// dual-domain (four-signature) message. If operatorKeys is nil or
+// operatorDomain is empty, the returned signer's Sign returns an error rather
+// than silently degrading to a member-only signature. Use this on the
+// production submission path, where operator keys are always loaded (fail-fast
+// at boot) and a missing operator signature is a defect, not a
+// graceful-degradation case.
 func NewDualDomainSignerStrict(memberKeys, operatorKeys *DKIMKeys, memberDomain, operatorDomain string) *DualDomainSigner {
 	s := NewDualDomainSigner(memberKeys, operatorKeys, memberDomain, operatorDomain)
 	s.requireOperator = true
@@ -278,9 +279,9 @@ func (s *DualDomainSigner) Sign(r io.Reader) ([]byte, error) {
 		return nil, fmt.Errorf("read message: %w", err)
 	}
 	if s.operator == nil && s.requireOperator {
-		// Defense-in-depth (#1340 M16): the caller required dual-domain
-		// signing but operator keys are nil. Refuse rather than ship a
-		// message missing the operator d=atmos.email signature pair.
+		// Defense-in-depth: the caller required dual-domain signing, but the
+		// operator signer is not configured. Refuse rather than ship a message
+		// missing the operator d=atmos.email signature pair.
 		return nil, fmt.Errorf("dual-domain signing required but operator DKIM keys are nil")
 	}
 	primarySigned, err := s.primary.signBytes(msgBytes)

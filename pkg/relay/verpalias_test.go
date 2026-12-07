@@ -3,16 +3,15 @@
 package relay
 
 // Tests for alias forward-bounce attribution via signed VERP tokens
-// (chainlink #1100 part 4/5, gitea #1428).
+// (gitea #1428).
 //
 // When the alias_forwarding flag is on and a VERPSigner is configured,
 // an alias-forwarded message goes out with an envelope sender of
 //
 //	bounces+alias+<idtoken>+<ts>+<tag>@<relayDomain>
 //
-// — an opaque signed token bound to the ALIAS ID, never the raw target
-// address (chainlink #1081: bounce attribution must not become an
-// address oracle). A bounce of that forward returns to this address,
+// The opaque signed token binds to the alias ID and keeps the target
+// address private. A bounce of that forward returns to this address,
 // passes the SAME VERPSigner.ParseAndVerify gate every other bounce
 // passes (the two-sided lesson from #1370/#1377), and fires the
 // alias-bounce handler so the bounce_count column can be incremented.

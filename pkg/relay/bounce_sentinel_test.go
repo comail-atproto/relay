@@ -2,7 +2,7 @@
 
 package relay
 
-// Tests covering the Phase 3 (chainlink #727) bounce-migration path: when
+// Tests covering the Phase 3 bounce-migration path: when
 // Sentinel enforcement is active, BounceProcessor must NOT call
 // UpdateMemberStatus — Sentinel's bounce_surge rule owns the suspend
 // action so the relay has exactly one auto-suspend path, not two

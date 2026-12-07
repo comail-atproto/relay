@@ -2,20 +2,12 @@
 
 package relay
 
-// Resend HTTP transport for comail's own system mail (chainlink #701).
+// Resend transports Accounts messages, email-change verification, and
+// signup verification when Relay enables it. OpMailer uses direct MX
+// for other system messages.
 //
-// When enabled (MAIL_TRANSPORT=resend AND RESEND_API_KEY set), the
-// OpMailer's per-Send method routes to ResendTransport.Send() instead
-// of the direct-MX path. ResendTransport posts a structured JSON body
-// to https://api.resend.com/emails — Resend builds the MIME envelope,
-// DKIM-signs with its own selectors on the configured From-domain
-// (comail.at), and delivers from its own warmed pool.
-//
-// Scope: user-facing system mail (signup verification, welcome,
-// key-regen, email-change verification, GDPR deletion notices). Operator-
-// internal mail (operator-ping, FBL complaint) stays on the direct-MX
-// path with d=atmos.email DKIM — those flows are part of the protocol
-// layer the rebrand explicitly leaves untouched (chainlink #443).
+// Resend receives JSON at https://api.resend.com/emails. It builds MIME,
+// signs with the configured From domain, and delivers through its pool.
 //
 // Failure modes:
 //   - 4xx from Resend: surfaced as error to the caller, NOT retried.
@@ -111,14 +103,8 @@ type resendEmailPayload struct {
 	Text    string            `json:"text,omitempty"`
 	HTML    string            `json:"html,omitempty"`
 	Headers map[string]string `json:"headers,omitempty"`
-	// ReplyTo maps to Resend's dedicated reply_to field. MUST be a
-	// top-level field — putting Reply-To inside Headers does not
-	// reach the outbound message because Resend filters well-known
-	// reply-routing headers out of the freeform Headers map and only
-	// honors the dedicated slot. Reported by Scott 2026-05-19 after
-	// a click-Reply on a live verification email bounced because the
-	// recipient client saw no Reply-To and used From: (hello@comail.at,
-	// which has no apex MX) instead.
+	// Use Resend's reply_to field. It drops Reply-To from the freeform
+	// headers, leaving replies to go to the From address.
 	ReplyTo string `json:"reply_to,omitempty"`
 }
 

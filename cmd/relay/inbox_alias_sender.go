@@ -49,11 +49,12 @@ func authorizeInboxAliasSender(ctx context.Context, wire *appcontrol.Client, did
 	return errInboxAliasSenderUnavailable
 }
 
-// inboxAliasMember returns the member record that signs an alias that Inbox
-// authorized. The sender's domain must be a Builders domain of the same DID.
-// Relay checks that first, so a domain the DID does not own is a lasting
-// refusal even while Inbox is unavailable, and Inbox is not asked about it.
+// inboxAliasMember loads keys for an alias authorized by Inbox. Without the
+// domain-signing authority, only the same owner's Builders domains can sign.
 func (h *submissionHandler) inboxAliasMember(ctx context.Context, actor, sender string) (*relay.MemberWithDomains, error) {
+	if h.inboxDomainSigning != nil {
+		return h.inboxDomainMember(ctx, actor, sender)
+	}
 	member, err := h.Lookup(ctx, actor)
 	if err != nil {
 		return nil, err

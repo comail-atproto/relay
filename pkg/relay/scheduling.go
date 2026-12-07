@@ -7,8 +7,7 @@ import (
 	"time"
 )
 
-// X-Comail-Send-At is the client-facing scheduling header (chainlink
-// #1365 scheduled send / send-later). A member sets it on an inbound
+// X-Comail-Send-At schedules delivery. A member sets it on an inbound
 // submission to request delivery no earlier than the given RFC3339
 // instant. The relay reads it at intake, validates it, stamps the
 // resulting time on the QueueEntry as ScheduledFor, and STRIPS it before
@@ -32,31 +31,13 @@ const MaxScheduleHorizon = 30 * 24 * time.Hour
 // is rejected.
 const schedulePastTolerance = 2 * time.Minute
 
-// ParseSendAt reads and validates the X-Comail-Send-At header from the
-// raw message bytes. It returns:
+// ParseSendAt reads the first X-Comail-Send-At header. Header names
+// are case-insensitive. A missing or empty value sends immediately,
+// as does a time within schedulePastTolerance before now.
 //
-//   - the zero time and a nil error when the header is absent (the common
-//     case — the message sends immediately, exactly as before #1365);
-//   - the parsed, validated time and a nil error when the header is
-//     present and in range (in the future, within MaxScheduleHorizon);
-//   - the zero time and a non-nil error when the header is present but
-//     unparseable or out of range (caller should reject the submission).
-//
-// now is passed in (rather than read from time.Time) so tests can drive
-// the boundary behavior deterministically without monkey-patching the
-// clock. The header value is matched case-insensitively per RFC 5322;
-// only the first occurrence is honored (RFC 5322 §3.6 allows multiple
-// but a scheduling instant is singular by intent).
-//
-// Out-of-range policy: a time in the past beyond schedulePastTolerance,
-// or farther than MaxScheduleHorizon in the future, is REJECTED (not
-// clamped). A rejected schedule is a client bug, and silently clamping
-// would either drop the message into the immediate-send path (changing
-// the member's intent) or hold it for 30 days (surprising). Returning an
-// error lets the SMTP layer 5xx the submission so the client can correct
-// it. A time within the past tolerance is clamped to "send now" by
-// returning the zero time, since the member's intent ("send around now")
-// is satisfied by immediate delivery.
+// A valid timestamp from now through MaxScheduleHorizon is kept.
+// An invalid timestamp or one outside the allowed time range
+// returns an error so the caller can reject the submission.
 func ParseSendAt(data []byte, now time.Time) (time.Time, error) {
 	raw, ok := getHeaderValue(data, SendAtHeader)
 	if !ok {
@@ -101,10 +82,8 @@ func StripSendAtHeader(data []byte) []byte {
 	return stripHeaderBytes(data, SendAtHeader)
 }
 
-// trimHeaderSpace trims leading/trailing ASCII whitespace (spaces and
-// tabs, the RFC 5322 header WSP) and a single trailing CR if present.
-// We avoid strings.TrimSpace only to keep this dependency-free of the
-// surrounding import set; the result is equivalent for header values.
+// trimHeaderSpace trims leading ASCII spaces and tabs (RFC 5322 WSP)
+// and trailing spaces, tabs, and CRs.
 func trimHeaderSpace(s string) string {
 	for len(s) > 0 && (s[0] == ' ' || s[0] == '\t') {
 		s = s[1:]

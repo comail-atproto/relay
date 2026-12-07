@@ -5,6 +5,7 @@ package admin
 import (
 	"context"
 	"crypto/x509"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"net/http"
@@ -34,9 +35,12 @@ func (a *API) provisionDomain(w http.ResponseWriter, r *http.Request, provision 
 		http.Error(w, "invalid domain claim", http.StatusBadRequest)
 		return
 	}
-	in.Domain = strings.ToLower(in.Domain)
+	a.provisionDomainClaim(w, r, in.DID, strings.ToLower(in.Domain), in.ClaimID, provision, authorize)
+}
+
+func (a *API) provisionDomainClaim(w http.ResponseWriter, r *http.Request, did, domain, claim string, provision func(context.Context, string, string, string, func() (relaystore.DomainSigningKeys, error)) (relaystore.DomainSigningKeys, error), authorize func(context.Context, string, string, string) error) {
 	if authorize != nil {
-		if err := authorize(r.Context(), in.DID, in.Domain, in.ClaimID); err != nil {
+		if err := authorize(r.Context(), did, domain, claim); err != nil {
 			status := http.StatusServiceUnavailable
 			if errors.Is(err, ErrInboxDomainNotAuthorized) {
 				status = http.StatusForbidden
@@ -45,9 +49,9 @@ func (a *API) provisionDomain(w http.ResponseWriter, r *http.Request, provision 
 			return
 		}
 	}
-	keys, err := provision(r.Context(), in.DID, in.Domain, in.ClaimID, func() (relaystore.DomainSigningKeys, error) {
+	keys, err := provision(r.Context(), did, domain, claim, func() (relaystore.DomainSigningKeys, error) {
 		var out relaystore.DomainSigningKeys
-		k, err := relay.GenerateDKIMKeys("atmos" + in.ClaimID[:12])
+		k, err := relay.GenerateDKIMKeys("atmos" + claim[:12])
 		if err != nil {
 			return out, err
 		}
@@ -71,13 +75,22 @@ func (a *API) provisionDomain(w http.ResponseWriter, r *http.Request, provision 
 	rsa, ed := k.RSADNSRecord(), k.EdDNSRecord()
 	_, rsaPublic, _ := strings.Cut(rsa, "p=")
 	_, edPublic, _ := strings.Cut(ed, "p=")
-	writeJSON(w, http.StatusOK, map[string]any{
+	response := map[string]any{
 		"selector": k.Selector, "dkim_rsa_public": rsaPublic, "dkim_ed_public": edPublic,
 		"dns_records": []map[string]string{
-			{"type": "TXT", "name": k.RSASelectorName() + "._domainkey." + in.Domain, "value": rsa},
-			{"type": "TXT", "name": k.EdSelectorName() + "._domainkey." + in.Domain, "value": ed},
+			{"type": "TXT", "name": k.RSASelectorName() + "._domainkey." + domain, "value": rsa},
+			{"type": "TXT", "name": k.EdSelectorName() + "._domainkey." + domain, "value": ed},
 		},
-	})
+	}
+	if authorize != nil {
+		_, err := a.store.GetOwnedMemberDomainSelector(r.Context(), did, domain)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			writeAccountHandoffError(w, err)
+			return
+		}
+		response["builders_enrolled"] = err == nil
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 func (a *API) cleanupAccountMail(w http.ResponseWriter, r *http.Request, did string) {

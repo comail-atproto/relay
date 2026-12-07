@@ -58,7 +58,7 @@ func TestFlagAuthority_OnWritesFileAndAudit(t *testing.T) {
 	}
 }
 
-// TestFlagAuthority_DIDs pins the per-DID live flip (chainlink #1024): a valid DID
+// TestFlagAuthority_DIDs pins the per-DID live flip: a valid DID
 // allowlist writes a DIDs override (flag resolves ON only for those DIDs);
 // empty or malformed DIDs are 400 and never write a partial override.
 func TestFlagAuthority_DIDs(t *testing.T) {

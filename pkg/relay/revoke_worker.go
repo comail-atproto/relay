@@ -2,7 +2,7 @@
 
 package relay
 
-// Durable revoke-queue worker (chainlink #905/#906).
+// Durable revoke-queue worker.
 //
 // Drains pending_revocations on a ticker. Each tick: claim every due
 // row, POST /admin/revoke for each, delete on 2xx, bump backoff on
@@ -161,10 +161,8 @@ func (w *RevokeWorker) handleOne(ctx context.Context, row relaystore.PendingRevo
 	err := w.client.RevokeMember(callCtx, row.DID, row.Reason)
 	if err == nil {
 		if delErr := w.store.DeleteRevocation(ctx, row.DID); delErr != nil {
-			// The labeler already revoked — re-trying the DELETE on
-			// the next tick is safe (DeleteRevocation tolerates a
-			// missing row) and the labeler endpoint is idempotent. Log
-			// and continue.
+			// The labeler already revoked access, but the queue entry
+			// could not be removed. The labeler accepts a repeat revoke.
 			log.Printf("revoke_worker.delete_error: did=%s err=%v", loghash.ForLog(row.DID), delErr)
 			return delErr
 		}

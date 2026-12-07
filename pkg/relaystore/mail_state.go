@@ -160,7 +160,8 @@ CREATE TABLE IF NOT EXISTS domain_mail_state (
 	warming_override TEXT NOT NULL DEFAULT '',
 	api_key_last_used_at TEXT NOT NULL DEFAULT '',
 	ownership_id TEXT NOT NULL DEFAULT '',
-	selector TEXT NOT NULL DEFAULT ''
+	selector TEXT NOT NULL DEFAULT '',
+	inbox_claim_id TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_domain_mail_state_member ON domain_mail_state(member_did);
 CREATE TABLE IF NOT EXISTS api_key_mail_state (
