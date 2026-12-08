@@ -297,6 +297,11 @@ func (c *pdsSMTPCapture) dial(context.Context, string) (net.Conn, error) {
 // PDS outcome status and the bytes that reached SMTP.
 func sendInboxPDS(t *testing.T, rig *sendAPITestRig, actor, mailbox, sender string) (string, string) {
 	t.Helper()
+	return sendInboxPDSAttempt(t, rig, actor, mailbox, sender, 1)
+}
+
+func sendInboxPDSAttempt(t *testing.T, rig *sendAPITestRig, actor, mailbox, sender string, attempt uint32) (string, string) {
+	t.Helper()
 	key := rig.withServiceAuth(t)
 	rig.h.pdsInboxIssuer = xrpcTestAppDID
 	operation := "op-" + strings.NewReplacer("@", "-", ".", "-").Replace(sender)
@@ -312,9 +317,9 @@ func sendInboxPDS(t *testing.T, rig *sendAPITestRig, actor, mailbox, sender stri
 		LookupMX:          func(context.Context, string) ([]*net.MX, error) { return []*net.MX{{Host: "mx.example.test"}}, nil },
 		DialMX:            capture.dial,
 	})
-	claims := xrpcClaims("pds-" + operation)
+	claims := xrpcClaims(fmt.Sprintf("pds-%s-%d", operation, attempt))
 	claims["lxm"] = pdsSubmissionMethod
-	body := fmt.Sprintf(`{"actorDid":%q,"operationId":%q,"requestDigest":"digest","targetDigest":%q,"attempt":1,"recipients":["bob@example.test"]}`, actor, operation, pdsTargetDigest(pdsTarget{RepoDID: actor}))
+	body := fmt.Sprintf(`{"actorDid":%q,"operationId":%q,"requestDigest":"digest","targetDigest":%q,"attempt":%d,"recipients":["bob@example.test"]}`, actor, operation, pdsTargetDigest(pdsTarget{RepoDID: actor}), attempt)
 	req := httptest.NewRequest(http.MethodPost, "/internal/pds-submission", strings.NewReader(body))
 	req.Header.Set("Authorization", "Bearer "+mintXRPCToken(t, key, claims))
 	req.Header.Set("X-Comail-Inbox-Mailbox", mailbox)

@@ -52,14 +52,11 @@ type RateLimitError struct {
 }
 
 func (e *RateLimitError) Error() string {
-	// Warming-aware message for per-domain warming rejects (chainlink #1219).
-	// Instead of the opaque "domain_hourly limit 2", explain that the DOMAIN
-	// is still warming and will ramp to full speed on its own — the confusion
-	// behind the locale.at incident, where a sender got a bare 429 and read it
-	// as a hard ceiling rather than a transient per-domain ramp. Only fires
-	// when a per-domain gate (domain_hourly/domain_daily) rejected AND the
-	// reported tier is warming/ramping; every other reject keeps the
-	// technical form (and machine-parseable retry_after token).
+	// Use a warming-aware message when a per-domain limit (domain_hourly or
+	// domain_daily) rejects a domain in the warming or ramping tier. Explain that
+	// the domain is still warming and will ramp up on its own rather than returning
+	// an opaque limit error. Every other rejection keeps the technical format and
+	// machine-parseable retry_after token.
 	if (e.LimitType == "domain_hourly" || e.LimitType == "domain_daily") &&
 		(e.Tier == TierWarming || e.Tier == TierRamping) {
 		unit := "hour"

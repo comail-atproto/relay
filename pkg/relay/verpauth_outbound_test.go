@@ -2,7 +2,7 @@
 
 package relay
 
-// Two-sided VERP authentication tests (chainlink #1370 C2 / #1087).
+// Two-sided VERP authentication tests.
 //
 // The pre-existing verpauth_test.go signs AND verifies with the same
 // in-memory signer, so it never proves the PRODUCTION outbound generator

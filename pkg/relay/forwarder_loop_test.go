@@ -74,8 +74,7 @@ func TestForwarder_SelfLoopMarkerDropped(t *testing.T) {
 	}
 }
 
-// TestForwarder_ForgedMarkerIgnored is the security regression for the
-// forgeable-marker false-positive (chainlink #1373 review): an external sender
+// TestForwarder_ForgedMarkerIgnored checks that an external sender
 // can set any X-Atmos-Forwarded value, but a value that is NOT this relay's
 // HMAC marker for this recipient must be IGNORED — the message forwards
 // normally rather than being falsely dropped as a loop.

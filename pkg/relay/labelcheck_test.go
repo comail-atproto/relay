@@ -35,6 +35,49 @@ func TestLabelCheckerVerified(t *testing.T) {
 	}
 }
 
+func TestLabelCheckerWithoutURLDeniesAccessAndNeverContactsAdmin(t *testing.T) {
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	checker := NewLabelChecker("", srv.Client())
+	checker.SetAdminURL(srv.URL)
+	checker.SetAdminToken("test-token")
+	ctx := context.Background()
+	did := "did:plc:test"
+	if ok, err := checker.CheckLabels(ctx, did, 0); ok || err == nil {
+		t.Errorf("CheckLabels = %v, %v; want unavailable", ok, err)
+	}
+	if labels, err := checker.QueryLabelsWithStatus(ctx, did); labels != nil || err == nil {
+		t.Errorf("QueryLabelsWithStatus = %v, %v; want unavailable", labels, err)
+	}
+	if labels, err := checker.QueryLabels(ctx, did); labels != nil || err == nil {
+		t.Errorf("QueryLabels = %v, %v; want unavailable", labels, err)
+	}
+	if states, err := checker.QueryVerificationState(ctx, did); states != nil || err == nil {
+		t.Errorf("QueryVerificationState = %v, %v; want unavailable", states, err)
+	}
+	if checker.Reachable() {
+		t.Error("disabled labeler reported reachable")
+	}
+	if err := checker.ForceReverify(ctx, did); err == nil {
+		t.Error("disabled labeler accepted reverification")
+	}
+	if err := checker.RevokeMember(ctx, did, "test"); err == nil {
+		t.Error("disabled labeler accepted revocation")
+	}
+	if err := checker.UnrevokeMember(ctx, did, "test"); err == nil {
+		t.Error("disabled labeler accepted unrevocation")
+	}
+	_ = checker.ProbeAdminReachable(ctx)
+	if got := requests.Load(); got != 0 {
+		t.Errorf("disabled labeler made %d admin requests", got)
+	}
+}
+
 func TestLabelCheckerMissingLabel(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Only return one label — should fail
@@ -480,7 +523,7 @@ func TestProbeAdminReachable_TransportErrorIsNotConfigBug(t *testing.T) {
 	}
 }
 
-// chainlink #900: QueryVerificationState parses the labeler's per-domain
+// QueryVerificationState parses the labeler's per-domain
 // reconciliation lifecycle and keys it by domain.
 func TestQueryVerificationState(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

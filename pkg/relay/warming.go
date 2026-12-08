@@ -12,12 +12,8 @@ const (
 	TierWarmed  = "warmed"
 )
 
-// WarmingConfig holds IP warming / new-member rate limit configuration.
-//
-// New members pass through two reduced-cap tiers before reaching their
-// configured per-member limits. This protects the shared relay IP's
-// reputation from a brand-new member accidentally (or maliciously)
-// blasting on day one.
+// WarmingConfig defines the two tiers with lower sending limits. Builders
+// domains and hosted Inbox mailboxes use different caps.
 //
 //	age 0..WarmingPeriod        → WarmingHourly / WarmingDaily
 //	age WarmingPeriod..RampingPeriod → RampingHourly / RampingDaily
@@ -28,16 +24,15 @@ const (
 // never RAISE a member's limit, only lower it.
 type WarmingConfig struct {
 	WarmingPeriod time.Duration // warming tier duration (default 7 days)
-	WarmingHourly int           // hourly cap during warming (default 5)
-	WarmingDaily  int           // daily cap during warming (default 20)
+	WarmingHourly int           // hourly cap during warming
+	WarmingDaily  int           // daily cap during warming
 
 	RampingPeriod time.Duration // ramping tier ends at this age (default 14 days)
-	RampingHourly int           // hourly cap during ramping (default 20)
-	RampingDaily  int           // daily cap during ramping (default 100)
+	RampingHourly int           // hourly cap during ramping
+	RampingDaily  int           // daily cap during ramping
 }
 
-// DefaultWarmingConfig returns sensible defaults for new-member warming.
-// See WarmingConfig for the tier model.
+// DefaultWarmingConfig returns the caps for Builders domains.
 func DefaultWarmingConfig() WarmingConfig {
 	return WarmingConfig{
 		WarmingPeriod: 7 * 24 * time.Hour,
@@ -66,9 +61,7 @@ func DefaultInboxWarmingConfig() WarmingConfig {
 	}
 }
 
-// ValidWarmingTier reports whether s names one of the three warming
-// tiers. Used to validate operator-supplied tier overrides before they
-// reach the store or the tier resolver (chainlink #665).
+// ValidWarmingTier reports whether s names a tier an operator can select.
 func ValidWarmingTier(s string) bool {
 	switch s {
 	case TierWarming, TierRamping, TierWarmed:
@@ -77,12 +70,8 @@ func ValidWarmingTier(s string) bool {
 	return false
 }
 
-// MemberTierWithOverride resolves a member's warming tier honoring an
-// explicit operator override (chainlink #665). A valid override
-// (warming|ramping|warmed) is returned as-is, taking precedence over
-// the age-based curve; empty or unrecognized values fall back to
-// MemberTier so a corrupt column can never grant more than the
-// age-based tier would.
+// MemberTierWithOverride uses the operator's override when it is a valid
+// tier. Empty or unrecognized values fall back to MemberTier.
 func MemberTierWithOverride(cfg WarmingConfig, override string, memberCreatedAt, now time.Time) string {
 	if ValidWarmingTier(override) {
 		return override
@@ -90,12 +79,9 @@ func MemberTierWithOverride(cfg WarmingConfig, override string, memberCreatedAt,
 	return MemberTier(cfg, memberCreatedAt, now)
 }
 
-// EffectiveDomainOverride resolves the warming-tier override that governs a
-// single domain's per-domain gate (chainlink #1223): the per-domain override
-// wins when set, else the account-level override, else "" (age-based). This
-// lets an operator pin one domain without touching the account or the
-// member's other (or future) domains. With no per-domain override it returns
-// the account override verbatim, so pre-#1223 behavior is unchanged.
+// EffectiveDomainOverride uses a valid domain override first. Otherwise it
+// returns the account override. This lets an operator set one domain's tier
+// independently of the account's other domains.
 func EffectiveDomainOverride(domainOverride, accountOverride string) string {
 	if ValidWarmingTier(domainOverride) {
 		return domainOverride
@@ -112,7 +98,7 @@ var warmingTierRank = map[string]int{
 }
 
 // TierAtLeast reports whether tier a is at or above tier b in the warming
-// progression (chainlink #1224). Used to forbid an operator override from
+// progression. Used to forbid an operator override from
 // DEMOTING a domain below its natural (age-based) tier: overrides may only
 // advance or hold, never throttle a healthy domain down by accident. A
 // deliberate throttle is a separate, purpose-built mechanism (the domain
@@ -157,7 +143,7 @@ func WarmingTotalDays(cfg WarmingConfig) int {
 // This is the single authoritative derivation: callers pass the same
 // now/UTC clock that drives MemberTier, so the displayed day number and
 // the enforced tier are computed from one input and cannot disagree
-// across timezones or a UTC-vs-local boundary (chainlink #849). The
+// across timezones or a UTC-vs-local boundary. The
 // client renders the result verbatim rather than recomputing elapsed
 // days in the browser.
 //
@@ -204,7 +190,7 @@ func WarmingLimits(cfg WarmingConfig, memberCreatedAt, now time.Time, memberHour
 }
 
 // WarmingLimitsWithOverride is WarmingLimits with an explicit operator
-// tier override applied first (chainlink #665): a valid override pins
+// tier override applied first: a valid override pins
 // the tier regardless of age; empty/invalid overrides resolve by age.
 // The min() composition rule is unchanged — an override to a lower
 // tier reduces an old member's caps, and an override never raises a
@@ -232,13 +218,9 @@ func WarmingLimitsForPolicy(cfg WarmingConfig, memberCreatedAt, now time.Time, m
 	return WarmingLimitsForPolicyWithOverride(cfg, "", memberCreatedAt, now, memberHourly, memberDaily, policy)
 }
 
-// WarmingLimitsForPolicyWithOverride is WarmingLimitsForPolicy with an
-// explicit operator tier override applied (chainlink #665). Precedence:
-// a valid override pins the tier and BEATS the label-derived
-// SkipWarming bypass — an explicit operator action outranks label
-// heuristics, otherwise a highly_trusted label would silently undo a
-// manual demotion. HourlyLimitMultiplier still composes afterward,
-// exactly as it does on the non-override path.
+// WarmingLimitsForPolicyWithOverride gives a valid operator tier override
+// precedence over SkipWarming. The policy's HourlyLimitMultiplier still
+// applies to the resulting hourly limit.
 func WarmingLimitsForPolicyWithOverride(cfg WarmingConfig, override string, memberCreatedAt, now time.Time, memberHourly, memberDaily int, policy *LabelPolicy) (hourly, daily int) {
 	hourly, daily, _ = WarmingLimitsAndTierForPolicy(cfg, override, memberCreatedAt, now, memberHourly, memberDaily, policy)
 	return

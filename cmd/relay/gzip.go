@@ -9,18 +9,18 @@ import (
 	"sync"
 )
 
-// gzipMiddleware compresses allowlisted *text* responses for gzip-capable
-// clients (chainlink #1285). The admin dashboard ships ~159 KB of uncompressed
-// pico+htmx+CSS+HTML per cold load; gzip cuts that to ~34 KB. Non-text or
-// already-encoded responses (images, /metrics is text and IS compressed) pass
-// through untouched, and Vary: Accept-Encoding is always set so shared caches
-// key correctly.
+// gzipMiddleware compresses allowlisted text responses for gzip-capable
+// clients. The admin dashboard ships ~159 KB of uncompressed
+// pico+htmx+CSS+HTML per cold load. Gzip cuts that to ~34 KB. Non-text or
+// already-encoded responses pass through untouched (/metrics is text and is
+// compressed). Vary: Accept-Encoding is always set so shared caches key
+// correctly.
 //
-// Deliberately stdlib-only (no new dependency / vendor churn) and deliberately
-// WITHOUT a Flusher: the admin server has no SSE/streaming handlers, so hiding
-// Flusher can't break anything, and exposing one would require flushing the
-// gzip writer mid-stream. If a streaming admin endpoint is ever added, this
-// must grow a Flush() that flushes g.gz then the underlying Flusher.
+// This uses the standard library only and omits http.Flusher. The admin
+// server has no SSE or streaming handlers, and exposing Flusher would require
+// flushing the gzip writer mid-stream. If a streaming admin endpoint is added,
+// gzipResponseWriter needs a Flush method that flushes g.gz and then the
+// underlying Flusher.
 func gzipMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Add("Vary", "Accept-Encoding")
@@ -53,10 +53,10 @@ func (g *gzipResponseWriter) Unwrap() http.ResponseWriter {
 	return g.ResponseWriter
 }
 
-// decide picks compress-vs-passthrough on the first write, based on the
-// response Content-Type (sniffed from the body when the handler didn't set it,
-// mirroring net/http). Headers are mutated BEFORE the underlying writer flushes
-// them.
+// decide chooses between compression and passthrough on the first write or
+// WriteHeader call, based on the response Content-Type (sniffed from firstWrite
+// when unset, mirroring net/http). It mutates headers before the underlying
+// writer sends them.
 func (g *gzipResponseWriter) decide(firstWrite []byte) {
 	g.decided = true
 	h := g.Header()

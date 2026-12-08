@@ -200,11 +200,9 @@ func readCapped(r io.Reader) ([]byte, error) {
 	return buf, nil
 }
 
-// parseXML decodes the XML body into an AggregateReport. We configure the
-// decoder to be lenient with namespaces (Microsoft prefixes every element)
-// and to use only the local name for matching — which is what encoding/xml
-// does by default once you tell it which name to look for. Strict=false
-// tolerates unescaped ampersands and similar minor non-compliance.
+// parseXML decodes the XML body into an AggregateReport and validates
+// required RFC 7489 fields. Strict=false tolerates unescaped ampersands
+// and similar minor non-compliance.
 func parseXML(r io.Reader) (*AggregateReport, error) {
 	d := xml.NewDecoder(r)
 	d.Strict = false
@@ -259,11 +257,10 @@ func normalize(r *AggregateReport) {
 	}
 }
 
-// parseRFC5322 walks an email message looking for the first attachment whose
-// content-type or filename identifies it as a DMARC aggregate report
-// (application/zip, application/gzip, application/xml, or a filename ending
-// in .xml.gz / .xml.zip / .xml). The attachment body is then recursed back
-// into parseDepth.
+// parseRFC5322 extracts a DMARC aggregate report from an email message
+// and recurses its body into parseDepth. For a single-part message, the
+// message body itself is the report; for multipart messages, it reads the
+// first part that partIsDMARCAttachment matches.
 func parseRFC5322(data []byte, depth int) (*AggregateReport, error) {
 	msg, err := mail.ReadMessage(bytes.NewReader(data))
 	if err != nil {
@@ -314,10 +311,11 @@ func parseRFC5322(data []byte, depth int) (*AggregateReport, error) {
 
 // partIsDMARCAttachment returns true if a multipart part looks like it
 // carries a DMARC report — either by content-type (application/zip,
-// application/gzip, application/x-gzip, application/xml, text/xml) or by
-// filename extension (.xml, .xml.gz, .xml.zip, .zip, .gz).
+// application/x-zip, application/x-zip-compressed, application/gzip,
+// application/x-gzip, application/xml, text/xml) or by filename extension
+// (.xml, .xml.gz, .xml.zip, .zip, .gz).
 //
-// Gmail and Microsoft set Content-Type correctly; smaller reporters
+// Gmail and Microsoft set Content-Type correctly. Smaller reporters
 // sometimes ship application/octet-stream and only the filename gives it
 // away.
 func partIsDMARCAttachment(part *multipart.Part) bool {
@@ -347,13 +345,11 @@ func partIsDMARCAttachment(part *multipart.Part) bool {
 	return false
 }
 
-// decodeBody reads a MIME body, applying base64 / quoted-printable decoding
-// only when the part headers indicate it. (mime/multipart's NextPart already
-// strips quoted-printable when CTE says so, but does NOT decode base64 — we
-// have to do that ourselves.)
-//
-// The read is capped at MaxDMARCReportSize+1 so an enormous attachment
-// can't OOM the relay before we get to the decompression check.
+// decodeBody reads a MIME body up to MaxDMARCReportSize+1 bytes (so an
+// enormous attachment cannot OOM the relay before the decompression
+// check) and decodes base64 when Content-Transfer-Encoding indicates it.
+// (mime/multipart's NextPart decodes quoted-printable transparently, not
+// base64.)
 func decodeBody(r io.Reader, cte string) ([]byte, error) {
 	body, err := io.ReadAll(io.LimitReader(r, MaxDMARCReportSize+1))
 	if err != nil {

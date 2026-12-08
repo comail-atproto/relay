@@ -10,9 +10,8 @@ import (
 	"time"
 )
 
-// TestSNICertReloader_DispatchesBySNI is the core invariant of
-// chainlink #461: two reloaders mapped to two hostnames must each
-// return their own cert when the matching SNI ServerName is supplied.
+// TestSNICertReloader_DispatchesBySNI checks that each reloader returns
+// its own certificate for the matching SNI ServerName.
 // Before SNICertReloader existed, the publicDomains path built a
 // static map at startup; this test pins the new dispatcher path that
 // also live-reloads from disk.

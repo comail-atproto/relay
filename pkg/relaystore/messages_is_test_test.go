@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-// TestIsTest_ExcludedFromMemberReputation pins chainlink #910: a message
+// TestIsTest_ExcludedFromMemberReputation checks that a message
 // inserted with IsTest=true must round-trip through the column and be
 // excluded from every per-member reputation read site. The repro is the
 // 2026-05-27 onboarding test-send that pushed a brand-new member to a

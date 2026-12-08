@@ -51,6 +51,22 @@ func (s *Store) CleanupAccountMail(ctx context.Context, did string, c AccountCle
 	if !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
+	var inboxActive bool
+	query := "SELECT EXISTS(SELECT 1 FROM domain_mail_state WHERE member_did=? AND inbox_claim_id<>''"
+	args := []any{did}
+	if c.Kind == "domain" {
+		if len(c.Domains) != 1 {
+			return ErrAccountHandoffConflict
+		}
+		query += " AND domain=?"
+		args = append(args, c.Domains[0].Domain)
+	}
+	if err := tx.QueryRowContext(ctx, query+")", args...).Scan(&inboxActive); err != nil {
+		return err
+	}
+	if inboxActive {
+		return ErrDomainInboxActive
+	}
 	accounts, closeAccounts, err := s.accountSnapshot(ctx)
 	if err != nil {
 		return err

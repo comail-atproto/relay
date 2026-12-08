@@ -14,8 +14,8 @@ import (
 	"github.com/comail-atproto/comail-relay/pkg/loghash"
 )
 
-// Suppression is a per-member, per-recipient block: future mail from
-// this member to this recipient is rejected at SMTP accept time.
+// Suppression records a member-recipient pair and the evidence for
+// blocking delivery. The caller uses Source to decide what mail to block.
 type Suppression struct {
 	MemberDID     string
 	RecipientAddr string
@@ -268,7 +268,8 @@ func (s *Store) resolveFBLRecipient(ctx context.Context, q interface {
 	return match, true, nil
 }
 
-// IsSuppressed reports whether a recipient has unsubscribed from a member.
+// IsSuppressed checks for any stored suppression, including older rows
+// that store the address in a different format.
 func (s *Store) IsSuppressed(ctx context.Context, memberDID, recipient string) (bool, error) {
 	var one int
 	err := s.db.QueryRowContext(ctx,

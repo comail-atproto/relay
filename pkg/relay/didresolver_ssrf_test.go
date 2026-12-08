@@ -14,8 +14,7 @@ import (
 	"github.com/comail-atproto/comail-relay/pkg/ssrfguard"
 )
 
-// TestDIDResolver_GuardedClient_RejectsLoopback is the red-before-green
-// proof for chainlink #591. When the DID resolver is constructed with
+// TestDIDResolver_GuardedClient_RejectsLoopback checks the DID resolver. With
 // the SSRF-guarded client (the production wiring), it must refuse to
 // fetch a did:web document whose hostname resolves to loopback — even
 // if the attacker controls the DID.

@@ -2,7 +2,7 @@
 
 package relay
 
-// Durable unrevoke-queue worker (chainlink #1005).
+// Durable unrevoke-queue worker.
 //
 // The mirror of revoke_worker.go: drains pending_unrevocations on a
 // ticker. Each tick: claim every due row, POST /admin/unrevoke for

@@ -13,22 +13,20 @@ import (
 	"github.com/emersion/go-msgauth/dkim"
 )
 
-// WarmupSigner produces a SINGLE RSA DKIM signature using a verbatim selector,
-// for IP-warming mail sent from an unaffiliated domain (chainlink #1231/#1273).
+// WarmupSigner produces a single RSA DKIM signature using a verbatim selector
+// for IP-warming mail sent from an unaffiliated domain.
 //
-// It deliberately does NOT reuse DKIMSigner / DualDomainSigner: those sign the
-// dual RSA+Ed25519 pair the production relay needs for DMARC alignment + FBL
-// routing, AND they append "r"/"e" to the base selector (so a base of "warm1"
+// It does not reuse DKIMSigner or DualDomainSigner: those sign the dual
+// RSA+Ed25519 pair the production relay needs for DMARC alignment and FBL
+// routing, and they append "r" or "e" to the base selector (so a base of "warm1"
 // would publish as "warm1r._domainkey" / "warm1e._domainkey"). The EU-warmer's
-// DNS is intentionally minimal — a single RSA record published at the EXACT
-// configured selector, so the warmer signs with that selector verbatim and RSA only.
+// DNS publishes a single RSA record at the exact configured selector, so the
+// warmer signs with that selector verbatim and RSA only.
 //
-// This is NOT new DKIM crypto: it reuses the same vendored
-// github.com/emersion/go-msgauth/dkim signer the relay uses, the same SHA-256
-// hash, and the same relaxed canonicalization the library defaults to. It only
-// differs in selector naming (verbatim, not suffixed) and algorithm count
-// (RSA-only, not dual). Keeping it as a separate, tiny signer means the warming
-// path can never accidentally drag in the operator/member dual-domain stacking
+// It reuses github.com/emersion/go-msgauth/dkim with SHA-256 and the library's
+// default relaxed canonicalization, differing only in selector naming (verbatim,
+// not suffixed) and algorithm count (RSA-only, not dual). Keeping it separate
+// prevents the warming path from pulling in operator/member dual-domain stacking
 // that would couple it to the atmos.email reputation we are isolating from.
 type WarmupSigner struct {
 	rsaPriv  *rsa.PrivateKey
@@ -55,10 +53,10 @@ var warmupSignedHeaderKeys = []string{
 	"content-type", "mime-version", "reply-to",
 }
 
-// NewWarmupSigner builds a single-RSA warmup signer. selector is used VERBATIM
-// (no "r"/"e" suffix), so it must equal the published DNS selector exactly.
-// Returns an error rather than signing if any required field is missing — the
-// caller (cmd/eu-warmer) treats that as "key absent, send nothing".
+// NewWarmupSigner builds a single-RSA warmup signer. selector is used verbatim
+// (no "r" or "e" suffix), so it must match the published DNS selector exactly.
+// It returns an error if any required field is missing; cmd/eu-warmer treats
+// that as key absent and sends nothing.
 func NewWarmupSigner(rsaPriv *rsa.PrivateKey, domain, selector string) (*WarmupSigner, error) {
 	if rsaPriv == nil {
 		return nil, fmt.Errorf("warmup signer: nil RSA private key")

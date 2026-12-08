@@ -2,7 +2,7 @@
 
 package main
 
-// Tests for chainlink #977 (Gitea issue #1385): dmarcWebhookNotifier
+// Regression test from Gitea #1385. dmarcWebhookNotifier
 // must include the canonical /ui/members deep link in the notify.Event
 // it fires, so the operator webhook payload carries an actionable URL.
 //

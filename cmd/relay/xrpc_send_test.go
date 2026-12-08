@@ -3,8 +3,7 @@
 package main
 
 // Contract tests for POST /xrpc/email.atmos.sendMessage — the
-// service-auth XRPC send endpoint (chainlink #827 issue 3/4, gitea
-// issue #1356).
+// service-auth XRPC send endpoint (Gitea #1356).
 //
 // Composition under test: an app presents a service-auth JWT; the
 // handler verifies it via serviceauth.Verify (issue 2/4), looks up the

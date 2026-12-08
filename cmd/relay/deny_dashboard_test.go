@@ -9,7 +9,7 @@ import (
 )
 
 // TestDenyDashboard pins the "logged out → sign-in screen, not a bare 401"
-// behavior (chainlink #1252) without changing how API/machine callers are
+// behavior without changing how API/machine callers are
 // denied: only a browser GET navigation (Accept: text/html) redirects.
 func TestDenyDashboard(t *testing.T) {
 	// Browser navigation → 303 to the sign-in page.

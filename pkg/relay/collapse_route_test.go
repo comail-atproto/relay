@@ -8,8 +8,8 @@ import "testing"
 // taxonomy used by the atmos_http_requests_total{path} label. The label
 // must stay low-cardinality (a fixed set of named buckets, never a raw
 // per-request path) so VictoriaMetrics series count stays bounded — but
-// it must be granular enough to drive a product feature-usage dashboard
-// (chainlink #826), so the high-traffic account / docs / API surfaces
+// it must be granular enough to drive a product feature-usage dashboard,
+// so the high-traffic account / docs / API surfaces
 // no longer all collapse into "/other".
 //
 // Each case is (input path, expected bucket). Adding a route to the app

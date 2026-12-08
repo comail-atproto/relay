@@ -10,8 +10,8 @@ import (
 
 // TestDeleteMember_ClearsAppGrants verifies that deleting a member who holds
 // an app_grants row succeeds (no FK violation under foreign_keys=ON) and that
-// the grant is cleared — app_grants must be in the member-delete FK registry
-// (chainlink #827, #903). Without the registry entry, DeleteMember would fail
+// the grant is cleared — app_grants must be in the member-delete FK registry.
+// Without the registry entry, DeleteMember would fail
 // and a GDPR erasure could not complete.
 func TestDeleteMember_ClearsAppGrants(t *testing.T) {
 	s := testStore(t)

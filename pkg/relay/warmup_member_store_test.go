@@ -115,7 +115,7 @@ func TestDomainAuthenticationTest_DoesNotPersistWarmupRecord(t *testing.T) {
 	}
 }
 
-// TestMemberWarmupSend_RecordsOurDomainRow is the core chainlink #1356
+// TestMemberWarmupSend_RecordsOurDomainRow is the core
 // second-pass assertion: a MEMBER warmup send (SendOne) is RECORDED on the
 // unified warming record with kind='our_domain', the member DID in
 // sender_did, and the chosen template subject — not just logged.

@@ -35,21 +35,16 @@ type MXRecord struct {
 	Preference uint16
 }
 
-// Pass returns true if all required checks passed. MX is intentionally
-// excluded: Comail members typically have sending-only
-// domains (no inbound mail) and legitimately publish no MX record.
-// Pre-#367 the labeler required MX, which silently blocked label
-// issuance for every sending-only operator (a member hit this on
-// prod 2026-05-08 — DKIM, SPF, DMARC, _atproto all green, labels
-// stuck because MX was missing). MX is still scanned so
-// operators can audit the failure list, but it no longer gates the
-// label.
+// Pass reports whether SPF, DKIM and DMARC passed for the labeler.
+// MX results are available for diagnostics. A sending-only domain can
+// qualify without MX records.
 func (r *Result) Pass() bool {
 	return r.SPF && r.DKIM && r.DMARC
 }
 
-// CriticalPass returns true if the hard-requirement checks passed (SPF + DKIM).
-// DMARC is recommended but not required for delivery.
+// CriticalPass reports whether SPF and DKIM passed the relay's DNS gate.
+// That gate logs a DMARC failure and checks SPF and DKIM to decide whether
+// to allow the send. The labeler's Pass check also requires DMARC.
 func (r *Result) CriticalPass() bool {
 	return r.SPF && r.DKIM
 }
@@ -112,12 +107,9 @@ func validDKIMSelector(selector string) bool {
 
 // Verify runs all DNS checks for the given domain and DKIM selectors.
 //
-// The domain is validated against the DNS-name charset + length rules
-// BEFORE any lookup is issued: a malformed domain (illegal chars,
-// over-length) would otherwise flow into resolver query names and the
-// raw bytes could surface in Result.Failures (a log/UI injection sink).
-// On such a domain every check is marked failed and no resolver calls
-// are made (security re-audit #1564).
+// Verify checks the domain name before using it in a DNS query. For an
+// invalid name, every check fails without a lookup. The failure message
+// omits the raw input because logs and operator screens display it.
 func (v *Verifier) Verify(ctx context.Context, domain string, dkimSelectors []string) Result {
 	var r Result
 

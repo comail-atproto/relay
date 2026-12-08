@@ -166,13 +166,17 @@ func startBackgroundWorkers(deps workerDeps) {
 			probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			defer cancel()
 
-			req, _ := http.NewRequestWithContext(probeCtx, http.MethodGet,
-				cfg.LabelerURL+"/xrpc/com.atproto.label.queryLabels?uriPatterns=did:plc:healthprobe", nil)
-			if resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req); err != nil {
-				metrics.LabelerReachable.Set(0)
-			} else {
-				resp.Body.Close()
-				metrics.LabelerReachable.Set(1)
+			if cfg.LabelerURL != "" {
+				req, err := http.NewRequestWithContext(probeCtx, http.MethodGet,
+					cfg.LabelerURL+"/xrpc/com.atproto.label.queryLabels?uriPatterns=did:plc:healthprobe", nil)
+				if err != nil {
+					metrics.LabelerReachable.Set(0)
+				} else if resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req); err != nil {
+					metrics.LabelerReachable.Set(0)
+				} else {
+					resp.Body.Close()
+					metrics.LabelerReachable.Set(1)
+				}
 			}
 
 			if ospreyEnforcer != nil {

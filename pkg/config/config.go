@@ -18,8 +18,7 @@ import (
 // is operator-only: revoke can negate every label for any DID and bootstrap
 // can inject attestations. Mirroring gdpr.ErrNoSalt, the labeler wires this
 // into its startup path so a token-less deploy refuses to bind a listener
-// rather than silently serving those endpoints unauthenticated. Fail closed:
-// crash loudly over a silent auth bypass (gitea mail#1342).
+// rather than silently serving those endpoints unauthenticated.
 var ErrNoAdminToken = errors.New("config: adminToken (ADMIN_TOKEN) is unset — labeler admin endpoints would be unauthenticated")
 
 type Config struct {
@@ -48,9 +47,8 @@ type Config struct {
 	PLCRequestDelay time.Duration `json:"plcRequestDelay"`
 
 	// PDSRecheckInterval controls how often the labeler re-verifies that
-	// each attestation record still exists in the member's PDS
-	// (chainlink #907 — defense in depth behind the relay's revocation
-	// push). Default 24h. Set to a negative duration to disable the
+	// each attestation record still exists in the member's PDS. This backs
+	// up the relay's revocation push. Default 24h. A negative duration disables the
 	// checker entirely.
 	PDSRecheckInterval time.Duration `json:"pdsRecheckInterval"`
 	// PDSRecheckRequestDelay is the minimum gap between network checks
@@ -177,8 +175,7 @@ func Load(path string) (*Config, error) {
 // handlers only enforce the constant-time token compare when adminToken is
 // non-empty, so an unset token leaves revoke/reverify/bootstrap completely
 // open. The labeler has no legitimate token-less mode, so this fails closed
-// at startup — refuse to start rather than mount an unauthenticated admin
-// surface (gitea mail#1342).
+// at startup rather than mounting an unauthenticated admin surface.
 func (c *Config) RequireAdminToken() error {
 	if strings.TrimSpace(c.AdminToken) == "" {
 		return ErrNoAdminToken

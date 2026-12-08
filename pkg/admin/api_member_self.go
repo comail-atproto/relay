@@ -103,8 +103,9 @@ func (a *API) handleMemberSelfStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Account-status reads accept any valid key scope. Try account-owned keys
-	// before legacy domain hashes; mutations enforce domain scope separately.
+	// Account-status reads accept any valid key scope. Mutations enforce domain
+	// scope separately. matchMemberAPIKey tries account-owned keys before legacy
+	// domain hashes.
 	match, ok, err := a.matchMemberAPIKey(r.Context(), member.DID, domains, apiKey)
 	if err != nil {
 		log.Printf("member.self_status: did=%s match_err=%v", loghash.ForLog(member.DID), err)

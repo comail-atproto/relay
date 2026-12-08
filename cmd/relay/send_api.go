@@ -555,8 +555,8 @@ func classifySendError(err error) sendErrorCode {
 			return sendErrorCode{http.StatusUnprocessableEntity, "ALL_RECIPIENTS_SUPPRESSED"}
 		}
 	}
-	// Prefer typed rate errors so wording changes do not alter the response.
-	// The cases below retain legacy message-based classifications.
+	// Prefer typed rate-limit and SMTP errors so wording changes do not alter the
+	// response. The string checks below retain message-based classifications.
 	var rle *relay.RateLimitError
 	if errors.As(err, &rle) {
 		return sendErrorCode{http.StatusTooManyRequests, "RATE_LIMITED"}

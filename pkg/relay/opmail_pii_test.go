@@ -12,7 +12,7 @@ import (
 )
 
 // TestOpMailSentLogRedactsRecipient is the PII canary for the
-// `opmail.sent` log line on BOTH delivery paths (chainlink #1170):
+// `opmail.sent` log line on BOTH delivery paths:
 //   - direct-MX / warmed-relay path (SendMemberWelcome), and
 //   - transport path (SendSignupVerification via a wired transport).
 //

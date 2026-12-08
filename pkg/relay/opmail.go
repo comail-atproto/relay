@@ -105,7 +105,7 @@ const (
 	// OpMailDeletionScheduled is sent immediately after the user POSTs
 	// /account/settings/delete/request — confirms the request and
 	// gives the user the reactivate + export links. GDPR Phase B
-	// (chainlink #471 / #468).
+	//
 	OpMailDeletionScheduled OpMailKind = "deletion_scheduled"
 	// OpMailDeletionReminder fires from the hourly cleanup worker
 	// roughly 7 days before the cooldown expires.
@@ -246,16 +246,9 @@ type OpMailer struct {
 	// is replaced by SetMailTemplates for operator overrides.
 	templates *mailTemplates
 
-	// transport, when non-nil, routes USER-FACING system mail
-	// (signup verification, welcome, key-regen, email-change
-	// verification, GDPR deletion notices) through a structured-API
-	// path (currently ResendTransport) instead of the direct-MX +
-	// d=atmos.email DKIM path above. Operator-internal mail
-	// (operator-ping, FBL complaints) always stays on the direct-MX
-	// path regardless — that's the operator/protocol layer the
-	// rebrand explicitly leaves untouched (chainlink #443 + #701).
-	// Wired via SetTransport from cmd/relay when both RESEND_API_KEY
-	// is set AND MAIL_TRANSPORT=resend.
+	// When configured, transport sends the system messages selected by
+	// kindRoutesViaTransport through a structured API. Other system mail
+	// uses direct MX delivery.
 	transport MailTransport
 }
 
@@ -296,7 +289,7 @@ func kindIsUserFacing(kind OpMailKind) bool {
 // Other system mail (member welcome, key regeneration and deletion notices)
 // goes to a verified, engaged recipient and rides the relay's own
 // warmed IP, because routing our own mail through the shared sending
-// reputation layer is the entire point of comail (chainlink #1169). Those
+// reputation layer is the entire point of comail. Those
 // kinds sign d=comail.at (From hello@comail.at, SPF-authorized for the relay
 // IP) and keep the user-facing Reply-To via kindIsUserFacing. When no
 // transport is wired, even the verification mail falls back to direct-MX.
@@ -327,18 +320,8 @@ func WithOpMailMetrics(metrics OpMailMetrics) func(*OpMailer) {
 	return func(m *OpMailer) { m.metrics = metrics }
 }
 
-// SetTransport wires a MailTransport (typically ResendTransport) used
-// to dispatch user-facing system mail. When set, kinds for which
-// kindIsUserFacing returns true route through the transport instead of
-// the direct-MX path; operator-internal kinds (operator-ping, FBL
-// complaint) continue on the direct-MX path regardless. Passing nil
-// returns the OpMailer to single-path direct-MX mode.
-//
-// This is the load-bearing wiring point for chainlink #701: cmd/relay
-// calls SetTransport(NewResendTransport(...)) only when both
-// RESEND_API_KEY is set AND MAIL_TRANSPORT=resend, so a key landing
-// in sops by itself is not a behaviour change — the operator opts in
-// via env, can opt back out by clearing the env and redeploying.
+// SetTransport sets the sender for system messages selected by
+// kindRoutesViaTransport. The other messages use direct MX delivery.
 func (m *OpMailer) SetTransport(t MailTransport) {
 	m.transport = t
 }
@@ -512,7 +495,7 @@ var ErrNoContactEmail = fmt.Errorf("opmail: no contact email on file")
 // `fromLocal` is the local-part of the From header ("ops" or "welcome");
 // the domain half is always m.ctx.RelayDomain so DKIM alignment holds.
 //
-// chainlink #701: when a transport is wired AND the kind is user-facing
+// When a transport is configured and the kind is user-facing
 // (kindIsUserFacing), this method routes through the transport at the
 // (subject, body) level instead of building MIME + DKIM-signing locally.
 // The transport (typically Resend) handles its own envelope + signing.
@@ -693,8 +676,8 @@ func generateMIMEBoundary() string {
 // port 8025 for the operator to inspect. Mailpit terminates the
 // message; it does not forward to the public internet.
 //
-// Used by cmd/relay/admin.go when cfg.IsStaging() is true (chainlink
-// #383 Phase 1). The signature matches OpMailSendFunc so callers
+// Used by cmd/relay/admin.go when cfg.IsStaging() is true. The signature
+// matches OpMailSendFunc so callers
 // don't have to branch — the constructor picks the sender once at
 // startup and the rest of the mailer path is unchanged.
 func StagingOpMailSender(addr string) OpMailSendFunc {

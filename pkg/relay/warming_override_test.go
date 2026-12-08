@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// Operator warming-tier override (chainlink #665 / gitea #1410): an
+// Operator warming-tier override (gitea #1410): an
 // explicit per-member override must take precedence over the age-based
 // tier curve in MemberTier/WarmingLimits resolution. These tests pin
 // the override-aware variants; the legacy functions keep their exact

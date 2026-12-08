@@ -4,12 +4,10 @@ package sentinel
 
 // Durable alert-delivery dispatcher. The Engine calls RetryPass at the
 // top of each runTick and FireAndForget right after a new alert is
-// persisted; the alerter package keeps the durable-queue semantics —
-// rows stay 'pending' until either a 2xx response flips them to
-// 'delivered' or attempts hit MaxAttempts and the row is marked
+// persisted. Rows stay 'pending' until either a 2xx response flips them
+// to 'delivered' or attempts hit MaxAttempts and the row is marked
 // 'failed'. Receivers can scan /admin/sentinel/alerts to see anything
-// the webhook never reached, satisfying the decision doc's mitigation
-// for "Webhook delivery failure".
+// the webhook never reached.
 
 import (
 	"context"
@@ -77,18 +75,15 @@ func (d *Dispatcher) MaxAttempts() int64 {
 const RetryPassBudget = 20 * time.Second
 
 // RetryPass scans the pending-alert queue and attempts each row once.
-// Called from runTick at the top of every tick — cheap when the queue
-// is empty (one indexed COUNT against a partial index). When the
-// sender is nil (no webhook URL configured), the pass returns
-// immediately so rows stay 'pending' in the durable queue: a webhook
-// configured later will pick them up. The doc's "admin UI always
-// shows all alerts regardless of webhook status" assumes nothing
-// silently writes 'failed' just because delivery is unconfigured.
+// Called from runTick at the top of every tick. When the sender is nil
+// (no webhook URL configured), the pass returns immediately so rows
+// stay 'pending' in the durable queue: a webhook configured later will
+// pick them up, and the admin UI still shows all alerts regardless of
+// webhook status.
 //
-// Wall-clock is bounded by RetryPassBudget; alerts that don't fit
-// in this pass surface on the next tick. The bound is independent
-// of the caller's tick context so the per-profile evaluation pass
-// always gets its share of the tick budget.
+// Wall-clock is bounded by RetryPassBudget (derived from ctx). Alerts
+// that don't fit in this pass surface on the next tick so the
+// per-profile evaluation pass gets its share of the tick budget.
 func (d *Dispatcher) RetryPass(ctx context.Context) {
 	if d == nil || d.store == nil {
 		return
@@ -141,11 +136,9 @@ func (d *Dispatcher) FireAndForget(ctx context.Context, alert relaystore.Sentine
 	}()
 }
 
-// attempt runs one delivery attempt and persists the outcome. Wraps
-// errors with the alert id so logs are greppable; folds metrics into
-// the appropriate outcome bucket. Never panics on a nil dispatcher /
-// nil sender — callers above already gate but this is the bottom of
-// the recursion.
+// attempt runs one delivery attempt, logs errors with the alert id,
+// updates metrics, and persists the outcome. Guards against a nil
+// dispatcher, sender, or store even though callers check ahead of time.
 func (d *Dispatcher) attempt(ctx context.Context, alert relaystore.SentinelAlert) {
 	if d == nil || d.sender == nil || d.store == nil {
 		return

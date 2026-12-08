@@ -176,32 +176,14 @@ func computeDummyAPIKeyHash(randSource io.Reader) ([]byte, error) {
 	return h, nil
 }
 
-// MatchAPIKey verifies a presented plaintext key against the member's
-// credentials and returns the matched scope (chainlink #350). The order is
-// load-bearing:
+// MatchAPIKey checks active account keys first. It looks for a recent
+// verification of a current hash before trying bcrypt. A successful match
+// uses the key's current scope. The fallback checks legacy domain hashes;
+// that match is limited to the matching domain and has an empty KeyID.
 //
-//  1. Account-owned api_keys rows (m.APIKeys) are checked FIRST. These are
-//     the source of truth post-decouple: they carry per-key scope and
-//     revocation (the store only loads non-revoked rows into APIKeys, so a
-//     revoked key never appears here and can never match).
-//  2. Legacy per-domain member_domains.api_key_hash (m.Domains[i].APIKeyHash)
-//     is the cutover fallback so a key that hasn't been backfilled into
-//     api_keys yet — or a node where the backfill migration hasn't run —
-//     still authenticates. A fallback match is always domain-scoped to the
-//     domain whose hash matched (KeyID == "").
-//
-// Scope is NOT enforced here — the caller compares the returned match against
-// the actual send's From: domain (via PermitsDomain) and separately confirms
-// the domain is owned by the member. This split keeps the cross-scope-send
-// rejection in one obvious place at each call site.
-//
-// Timing: a key that matched one of these hashes recently is confirmed from
-// memory without bcrypt. Any other key gets a bcrypt comparison per
-// candidate, breaking on the first match, like the pre-#350 per-domain loop,
-// so a wrong key costs what it did before. It does NOT itself equalize
-// the unknown-member branch — callers still invoke EqualizeAPIKeyBcryptTiming
-// on the member-not-found path so the DID-enumeration oracle defense (#592)
-// is preserved end-to-end.
+// Callers use PermitsDomain to check the actual From domain and verify
+// ownership separately. They call EqualizeAPIKeyBcryptTiming when the
+// member is missing.
 func (m *MemberWithDomains) MatchAPIKey(key string) (APIKeyMatch, bool) {
 	// A key seen before matches from memory, so a member with several keys
 	// does not pay bcrypt for the ones listed ahead of it.
@@ -241,7 +223,7 @@ func apiKeyMatch(key APIKeyAuth) APIKeyMatch {
 // Call this on every auth branch that *doesn't* run VerifyAPIKey but
 // otherwise would expose response-time information about whether a
 // record exists. The HTTP send API, SMTP AUTH, and admin self-service
-// endpoints all use this pattern. See chainlink #592 and CR-6.
+// endpoints all use this pattern. See CR-6.
 func EqualizeAPIKeyBcryptTiming(providedKey string) {
 	_ = VerifyAPIKey(providedKey, dummyAPIKeyHash)
 }

@@ -174,7 +174,7 @@ func TestSplitTXTRecord_RealRSARecord(t *testing.T) {
 }
 
 // TestDKIMKeysFromStored locks the round-trip contract relied on by
-// the per-domain UI page (Chainlink #338): bytes that the relay
+// the per-domain UI page: bytes that the relay
 // persists in member_domains.dkim_rsa_priv / dkim_ed_priv must be
 // reconstructible into a DKIMKeys whose RSADNSRecord / EdDNSRecord
 // match the original keys'. Without this guarantee the per-domain

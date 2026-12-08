@@ -31,8 +31,8 @@ func (t *captureTransport) Name() string {
 	return t.name
 }
 
-// TestOpMailer_TransportRoutes_UserFacingKinds pins the routing contract as
-// narrowed by chainlink #1169: with a transport wired, the VERIFICATION kinds
+// TestOpMailer_TransportRoutes_UserFacingKinds checks that with a
+// configured transport, verification mail
 // (unverified recipient) dispatch through it, while a verified-recipient kind
 // (member welcome, asserted at the end) stays on direct-MX / the warmed relay
 // IP. The original #701 contract routed all user-facing kinds via transport;
@@ -76,7 +76,7 @@ func TestOpMailer_TransportRoutes_UserFacingKinds(t *testing.T) {
 		})
 	}
 
-	// chainlink #1169: the VERIFIED-recipient kinds (member welcome here, as a
+	// The verified-recipient kinds (member welcome here, as a
 	// representative) must NOT ride the transport even when one is wired — they
 	// go direct-MX on the warmed relay IP. Confirm the routing behaviorally.
 	mxCap.lastData = nil
@@ -183,8 +183,7 @@ func TestOpMailer_TransportHeadersPreserved(t *testing.T) {
 	m := NewOpMailer(OpMailContext{RelayDomain: "atmos.email"}, nil, mxCap.send)
 	m.SetTransport(tx)
 
-	// Use a verification kind: it's the kind that still rides the transport
-	// after chainlink #1169 (member welcome now goes direct-MX).
+	// Verification uses the configured transport. Member welcome uses direct-to-MX delivery.
 	if _, err := m.SendEmailVerification(OpMailContext{RelayDomain: "atmos.email"},
 		"user@example.test", EmailVerificationData{Domain: "example.test", VerifyURL: "https://comail.at/verify?token=x"}); err != nil {
 		t.Fatalf("SendEmailVerification: %v", err)

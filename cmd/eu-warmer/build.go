@@ -78,8 +78,8 @@ func buildMessage(cfg Config, m message, now time.Time, recipient string) ([]byt
 }
 
 // messageID returns a unique, RFC-5322-shaped Message-ID anchored to the
-// sending domain. Random local part so two messages in the same second don't
-// collide.
+// sending domain (or "localhost" if empty), combining a nanosecond timestamp
+// with 12 random bytes so concurrent sends do not collide.
 func messageID(domain string) (string, error) {
 	if domain == "" {
 		domain = "localhost"

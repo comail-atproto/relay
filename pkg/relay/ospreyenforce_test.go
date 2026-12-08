@@ -1053,7 +1053,7 @@ func TestIsShadowLabel(t *testing.T) {
 	}
 }
 
-// --- chainlink #434: fail-stale max age ---------------------------------
+// --- fail-stale max age ---------------------------------
 
 // TestOspreyEnforcerFailStaleRespectsMaxAge pins the #434 fix: when
 // Osprey is unreachable AND the cached entry is older than maxStaleAge,

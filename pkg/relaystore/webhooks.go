@@ -259,9 +259,10 @@ func FilterMatches(filter, eventType string) bool {
 	return false
 }
 
-// CreateWebhookEndpoint checks required fields and counts all member endpoints
-// before insertion in the same transaction. The caller validates HTTPS and SSRF
-// restrictions; storage only requires a non-empty URL.
+// CreateWebhookEndpoint checks required fields, normalizes the event filter, and
+// enforces MaxWebhookEndpointsPerMember across all member endpoints in the same
+// transaction. The caller validates HTTPS and SSRF restrictions. Storage only
+// requires a non-empty URL.
 func (s *Store) CreateWebhookEndpoint(ctx context.Context, e *WebhookEndpoint) (int64, error) {
 	if e.MemberDID == "" || e.URL == "" || e.Secret == "" {
 		return 0, fmt.Errorf("webhook endpoint: member_did, url, secret required")

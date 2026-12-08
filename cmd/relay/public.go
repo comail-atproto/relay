@@ -170,7 +170,7 @@ func memberStatusSiteHandler(cfg *RelayConfig, memberAPI http.Handler) http.Hand
 // and carry no indexable value. To take the whole site out of search
 // during a closed period, replace the body with "Disallow: /".
 //
-// The AI-training bot block (chainlink #821) opts the entire origin
+// The AI-training bot block opts the entire origin
 // out of corpus collection by named scrapers that have publicly
 // committed to honoring robots.txt for training-data exclusion. This
 // is a policy signal — non-compliant scrapers ignore the directive
@@ -409,8 +409,11 @@ func loadSessionAuth(cfg *RelayConfig) (*sessions.Issuer, *sessions.Verifier) {
 // header points here by design (PublicBaseURL), so /u/ must remain
 // addressable, but we deliberately don't serve the marketing UI on the
 // infra host. /version + /healthz are kept reachable for monitoring,
-// and /v1/send mounts only when a submissionHandler is wired. The
-// catch-all returns 404 so a misdirected marketing request fails loudly.
+// /member/status mounts when memberAPI is provided, and submission
+// endpoints (/v1/send, /v1/events, /internal/pds-submission*, and
+// /xrpc/email.atmos.sendMessage) mount only when a submissionHandler
+// is wired. The catch-all returns 404 so a misdirected marketing
+// request fails loudly.
 func buildInfraMux(unsubscriber *relay.Unsubscriber, submissions *submissionHandler, healthHandler, memberAPI http.Handler) *http.ServeMux {
 	infraMux := http.NewServeMux()
 	infraMux.Handle("/u/", unsubscriber.Handler())
@@ -427,6 +430,7 @@ func buildInfraMux(unsubscriber *relay.Unsubscriber, submissions *submissionHand
 		infraMux.HandleFunc("/v1/send", submissions.HandleSendAPI)
 		infraMux.HandleFunc("/internal/pds-submission", submissions.HandlePDSSubmission)
 		infraMux.HandleFunc("/internal/pds-submission/capabilities", submissions.HandlePDSCapabilities)
+		infraMux.HandleFunc("/internal/pds-submission/allowance", submissions.HandlePDSSendingAllowance)
 		infraMux.HandleFunc("/v1/events", submissions.HandleEventsAPI)
 		infraMux.HandleFunc("/xrpc/email.atmos.sendMessage", submissions.HandleXRPCSendMessage)
 	}
@@ -619,7 +623,7 @@ func startPublicHTTPSListener(cfg *RelayConfig, metrics *relay.Metrics, publicHa
 		// security-headers is header-only and doesn't perturb status
 		// or duration. Staging plain-HTTP listener intentionally
 		// skips HSTS per RFC 6797 §7.2 (no STS over non-secure
-		// transport). chainlink #804.
+		// transport).
 		// otelhttp outermost so the server span covers the whole request
 		// (incl. security headers + metrics middleware). No-op tracer
 		// until COMAIL_OTLP_ENDPOINT is set.

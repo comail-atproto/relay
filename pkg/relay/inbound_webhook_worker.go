@@ -2,24 +2,14 @@
 
 package relay
 
-// Inbound-webhook delivery worker (chainlink #1528 phase 2 of 3).
+// The relay starts this worker with the service. On startup and each tick,
+// it refreshes metrics, processes up to 50 due deliveries, and removes old
+// delivered and dead-letter rows. Eligible deliveries use signed POST requests.
 //
-// Drains inbound_webhook_deliveries on a ticker. Each tick: refresh
-// metrics gauges, claim every due row, POST the stored payload to the
-// member's configured endpoint with HMAC signing, persist the outcome
-// (delivered / retry / dead-letter), then purge terminal rows older
-// than the retention window (custody minimization).
+// The HTTP client checks the destination again when it dials and refuses
+// redirects. A check at endpoint registration cannot cover DNS changes.
 //
-// Mirrors the #1005 UnrevokeWorker structure: construction with a
-// Config, interval loop with jitter, batch drain, shutdown on ctx
-// cancel. The HTTP client is ssrfguard.NewClient (resolve-and-pin at
-// dial time via Dialer.Control — the registration-time SSRF check from
-// P1 is not sufficient because of DNS rebinding). Redirects are disabled
-// entirely so a public URL that 302s to an internal address cannot
-// exfiltrate the relay's position.
-//
-// The worker starts unconditionally in cmd/relay — an empty queue is a
-// no-op.
+// The worker stops when its context is canceled.
 
 import (
 	"bytes"
@@ -49,10 +39,8 @@ import (
 // spec.
 const InboundWebhookHTTPTimeout = 30 * time.Second
 
-// InboundWebhookMaxResponseBytes caps the response body the worker
-// reads. We only need the status code; a small body snippet is kept
-// for the error log on non-2xx. Anything past this cap is discarded.
-// 1 MiB per the task spec.
+// InboundWebhookMaxResponseBytes limits how much of the body the worker reads.
+// The worker logs only a short excerpt when the receiver rejects a delivery.
 const InboundWebhookMaxResponseBytes = 1 << 20
 
 // InboundWebhookPurgeAge is how long terminal (delivered + dead_letter)
@@ -61,11 +49,9 @@ const InboundWebhookMaxResponseBytes = 1 << 20
 // table without bound.
 const InboundWebhookPurgeAge = 7 * 24 * time.Hour
 
-// inboundWebhookBackoffSchedule is the per-attempt delay before the
-// next retry. Index = attempt count after the failing attempt
-// (1-indexed: after the first failure attempt is 1, so we read
-// schedule[0] = 1m). The schedule sums to ~24h across 8 attempts:
-// 1m + 5m + 30m + 2h + 6h + 6h + 6h + 6h.
+// inboundWebhookBackoffSchedule starts with the delay after the first failure.
+// The eighth failed attempt moves the delivery to dead letter without
+// scheduling another retry.
 var inboundWebhookBackoffSchedule = []time.Duration{
 	1 * time.Minute,
 	5 * time.Minute,
@@ -420,10 +406,9 @@ func (w *InboundWebhookWorker) handleOne(ctx context.Context, row *relaystore.In
 	return fmt.Errorf("retry: %s", errMsg)
 }
 
-// post executes the HTTP call. Returns (statusCode, bodySnippet, err)
-// where err is non-nil only for transport-level failures (DNS, TLS,
-// connection reset, SSRF rejection). A non-2xx response returns the
-// status code with nil err — the caller treats >=400 as a retry.
+// post builds and sends the request. It returns an error if request creation
+// or transport fails. An HTTP status of 400 or higher returns the status and
+// bounded response body for the caller's retry decision.
 func (w *InboundWebhookWorker) post(ctx context.Context, endpoint *relaystore.InboundWebhookEndpoint, delivery *relaystore.InboundWebhookDelivery) (int, string, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, w.perCallTimeout)
 	defer cancel()

@@ -20,7 +20,7 @@ type Metrics struct {
 	MessagesRejected             *prometheus.CounterVec // reason: auth_failed, rate_limit, domain_mismatch, label_denied, queue_full, osprey_suspended, suppressed, smuggling_guard
 	MessagesSent                 prometheus.Counter
 	DeliveryAttempts             *prometheus.CounterVec // status: sent, bounced, deferred, provider_blocked, provider_held
-	DeliveryTLS                  *prometheus.CounterVec // outcome: verified, unverified, handshake_failed, not_offered (chainlink #1659)
+	DeliveryTLS                  *prometheus.CounterVec // outcome: verified, unverified, handshake_failed, not_offered
 	BouncesTotal                 *prometheus.CounterVec // type: hard, soft
 	SuppressionsRecorded         *prometheus.CounterVec // source: bounce, complaint or fbl; unsubscribe and operator writes are counted at their own surfaces
 	FBLRecipientResolution       *prometheus.CounterVec // result: matched or missing when resolving complaint suppressions
@@ -58,10 +58,9 @@ type Metrics struct {
 	DeliveryReviewReadable prometheus.GaugeFunc
 	DeliveryQueueDepth     prometheus.Gauge
 	MembersTotal           *prometheus.GaugeVec // status: active, suspended
-	// LifetimeSignups / LifetimeMessagesSent are monotonic gauges sourced
-	// from the relaystore lifetime_counters (chainlink #1174/#1175). Unlike
-	// MembersTotal (current) and the MessagesSent counter (resets on
-	// restart), these are the true all-time totals the status surfaces show.
+	// LifetimeSignups and LifetimeMessagesSent come from Relay's persistent
+	// lifetime counters. MembersTotal counts current members. The separate
+	// MessagesSent counter resets when the process restarts.
 	LifetimeSignups      prometheus.Gauge
 	LifetimeMessagesSent prometheus.Gauge
 	LabelerReachable     prometheus.Gauge
@@ -94,16 +93,13 @@ type Metrics struct {
 	// FBL/ARF complaint tracking
 	ComplaintsTotal *prometheus.CounterVec // feedback_type, provider
 
-	// Per-domain reputation gauges sampled by the domain-pause
-	// evaluator on each tick (chainlink #419 + #580). Bounce rate is
-	// the original auto-pause signal; complaint rate is the parallel
-	// FBL/ARF signal added in #580. Both are dimensionless fractions
-	// (0.0..1.0) — multiply by 100 in the dashboard to display as %.
-	// Cardinality is bounded by the number of enrolled member domains.
+	// The domain pause evaluator samples bounce and complaint rates on
+	// each tick. The rates are fractions from 0 to 1. Gauges are limited
+	// to enrolled member domains.
 	DomainBounceRate    *prometheus.GaugeVec // domain
 	DomainComplaintRate *prometheus.GaugeVec // domain
 
-	// Attestation drift (chainlink #431): 1 when a domain belongs to
+	// Attestation drift: 1 when a domain belongs to
 	// an active member whose DID has no effective verified-mail-operator
 	// label at the labeler, 0 when the attestation is present. Sampled
 	// by the periodic attestation-drift reconciler; detection only —
@@ -115,7 +111,7 @@ type Metrics struct {
 	// OAuth callback results
 	OAuthCallbacks *prometheus.CounterVec // type: enroll_auth, recovery, attestation, error
 
-	// Operator portal access observability (chainlink #1816): a single
+	// Operator portal access observability: a single
 	// counter behind the operator dashboard gate + handoff. Results:
 	//   established — /ui/auth/handoff planted a fresh operator cookie
 	//                (the cross-host OAuth→cookie step succeeded)
@@ -140,6 +136,9 @@ type Metrics struct {
 	RepliesForwarded *prometheus.CounterVec // status: sent, failed
 	InboundRejected  *prometheus.CounterVec // reason: rate_limit
 
+	InboxRecipientLookups *prometheus.CounterVec // outcome: routed, not_inbox, error, timeout, session_limit, concurrency_limit
+	InboxDomainSigning    *prometheus.CounterVec // operation: authorize_provision, authorize_send, provision; outcome: success, refused, error
+
 	// Labeler admin RPC outcomes — revoke + reverify are best-effort
 	// (delete shouldn't block on labeler reachability), so they're
 	// logged-and-continued rather than retried. This counter is the
@@ -148,7 +147,7 @@ type Metrics struct {
 	// 404 misconfig that masked the public-Caddy /admin/* backstop.
 	LabelerAdminCalls *prometheus.CounterVec // operation: revoke|reverify, status: ok|error
 
-	// Durable revoke-queue depth + oldest age (chainlink #906). The
+	// Durable revoke-queue depth + oldest age. The
 	// admin-delete path enqueues into pending_revocations and the
 	// background worker drains it with retry + backoff. A non-zero,
 	// growing depth or large oldest-age means the labeler-side revoke
@@ -157,7 +156,7 @@ type Metrics struct {
 	PendingRevocations             prometheus.Gauge
 	PendingRevocationOldestSeconds prometheus.Gauge
 
-	// Durable unrevoke-queue depth + oldest age (chainlink #1005). The
+	// Durable unrevoke-queue depth + oldest age. The
 	// re-enrollment path enqueues into pending_unrevocations and the
 	// background worker drains it with retry + backoff. A non-zero,
 	// growing depth means the labeler-side clear is failing and
@@ -170,7 +169,7 @@ type Metrics struct {
 	EventsConsumerOffset              prometheus.Gauge   // Last consumed Kafka offset
 	EventsConsumerReadErrors          prometheus.Counter // Transient Kafka read failures in the poll loop
 
-	// Inbound webhook delivery worker (chainlink #1528 P2). Depth +
+	// Inbound webhook delivery worker. Depth +
 	// oldest-age gauges are sampled each drain cycle; counters
 	// increment on terminal outcomes. The queue_depth/olest two-signal
 	// alert (depth>0 AND oldest>2h) catches a stuck worker or a
@@ -408,6 +407,14 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Name: "atmosphere_relay_inbound_rejected_total",
 			Help: "Inbound SMTP sessions rejected before classification, by reason.",
 		}, []string{"reason"}),
+		InboxRecipientLookups: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "atmosphere_relay_inbox_recipient_lookups_total",
+			Help: "Inbox recipient classifications, by outcome.",
+		}, []string{"outcome"}),
+		InboxDomainSigning: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "atmosphere_relay_inbox_domain_signing_total",
+			Help: "Inbox domain signing operations, by operation and outcome.",
+		}, []string{"operation", "outcome"}),
 		LabelerAdminCalls: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "atmosphere_relay_labeler_admin_calls_total",
 			Help: "Calls to the labeler's /admin/* endpoints (revoke, reverify), labelled by operation and outcome. Best-effort paths — sustained status=\"error\" rate indicates a config or reachability problem.",
@@ -545,6 +552,8 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 		m.InboundMessages,
 		m.RepliesForwarded,
 		m.InboundRejected,
+		m.InboxRecipientLookups,
+		m.InboxDomainSigning,
 		m.HTTPRequestsTotal,
 		m.HTTPRequestDuration,
 		m.EnrollFunnel,
@@ -620,7 +629,7 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 	m.RateLimitHits.WithLabelValues("hourly")
 	m.RateLimitHits.WithLabelValues("daily")
 	m.RateLimitHits.WithLabelValues("global")
-	// Per-domain warming gate rejections (chainlink #929/#933): pre-registered
+	// Per-domain warming gate rejections: pre-registered
 	// so the per-domain limit_type series exist from t=0 for dashboards/alerts.
 	m.RateLimitHits.WithLabelValues("domain_hourly")
 	m.RateLimitHits.WithLabelValues("domain_daily")
@@ -652,6 +661,14 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 	m.InboundMessages.WithLabelValues("postmaster")
 	m.RepliesForwarded.WithLabelValues("sent")
 	m.RepliesForwarded.WithLabelValues("failed")
+	for _, outcome := range []string{"routed", "not_inbox", "error", "timeout", "session_limit", "concurrency_limit"} {
+		m.InboxRecipientLookups.WithLabelValues(outcome)
+	}
+	for _, operation := range []string{"authorize_provision", "authorize_send", "provision"} {
+		for _, outcome := range []string{"success", "refused", "error"} {
+			m.InboxDomainSigning.WithLabelValues(operation, outcome)
+		}
+	}
 	for _, op := range []string{"revoke", "reverify"} {
 		for _, status := range []string{"ok", "error"} {
 			m.LabelerAdminCalls.WithLabelValues(op, status)
@@ -803,6 +820,12 @@ func (m *Metrics) RecordRejected(reason string) {
 	m.InboundRejected.WithLabelValues(reason).Inc()
 }
 
+func (m *Metrics) RecordInboxRecipientLookup(outcome string) {
+	if m.InboxRecipientLookups != nil {
+		m.InboxRecipientLookups.WithLabelValues(outcome).Inc()
+	}
+}
+
 // RecordFBLRecipientResolution implements relay.InboundMetrics.
 func (m *Metrics) RecordFBLRecipientResolution(result string) {
 	m.FBLRecipientResolution.WithLabelValues(result).Inc()
@@ -909,7 +932,7 @@ func normalizeMetricsHost(h string) string {
 //     is a member of a fixed allowlist (pinned by
 //     TestCollapseRoute_BoundedCardinality).
 //   - It must be granular enough to drive the product feature-usage
-//     dashboard (chainlink #826). Before this taxonomy, the high-traffic
+//     dashboard. Before this taxonomy, the high-traffic
 //     account / domains / docs / API surfaces all collapsed into
 //     "/other", so "which features do people use" was unanswerable.
 //

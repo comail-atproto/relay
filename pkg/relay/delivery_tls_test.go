@@ -2,8 +2,7 @@
 
 package relay
 
-// Opportunistic-TLS behavior of the direct-MX deliver path (chainlink
-// #1659).
+// These tests cover opportunistic TLS for direct-to-MX delivery.
 //
 // Background: the 2026-04-15 industry distrust of DigiCert Global Root
 // CA (G1) left Microsoft's *.protection.outlook.com MXs serving chains

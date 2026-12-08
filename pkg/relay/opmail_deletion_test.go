@@ -8,14 +8,13 @@ import (
 	"testing"
 )
 
-// GDPR deletion-mail rendering tests (chainlink #471, scope B4).
+// GDPR deletion email rendering tests.
 //
-// These tests pin the locked copy from chainlink #468 / Gitea #655's
+// These tests pin the approved wording from Gitea #655's
 // "Update 2026-05-13 PM" comment. The compliance copy was reviewed +
 // agreed-on by the operator; tests fail loudly if a future edit drifts
 // any visible string. If you need to change the copy, update both the
-// template AND the expected substrings here AND get sign-off on
-// chainlink #468 — the lock is intentional.
+// template and the expected substrings here, and get sign-off on the change.
 
 func TestOpMailer_DeletionScheduled_RendersLockedCopy(t *testing.T) {
 	m, cap := newTestOpMailer()

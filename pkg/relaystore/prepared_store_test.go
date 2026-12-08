@@ -162,6 +162,10 @@ func newLegacyTestStoreWithOptions(t testing.TB, dsn string, key PIIKey, opts St
 		return nil, err
 	}
 	s.accountsDB = accounts
+	if err := s.migrateInboxDomainClaims(); err != nil {
+		_ = s.Close()
+		return nil, err
+	}
 	if err := s.migrateHostedMessageColumns(); err != nil {
 		_ = s.Close()
 		return nil, err

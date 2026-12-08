@@ -2,22 +2,11 @@
 
 package relaystore
 
-// Sentinel storage: profile rows, per-window fingerprint sets, recipient
-// attempts, alert log, and operator overrides. Hot-path UPSERTs serve the
-// inline hooks; tick-side reads, rotation, alert delivery state, and override
-// queries use the same schema.
-//
-// Design notes:
-//   - The hooks called from SMTP submission, delivery, and FBL handlers
-//     do a single UPSERT per event (INSERT ... ON CONFLICT DO UPDATE).
-//     They MUST stay fast — anything that needs aggregation runs in the
-//     tick goroutine, not the hot path.
-//   - sentinel_window_fingerprints is pruned on window rotation, not on
-//     a separate janitor pass. Keeping the lifecycle bound to the tick
-//     means there's no second worker that could fall behind and bloat
-//     the table.
-//   - sentinel_recipient_attempts has a daily janitor for the list_washing
-//     detection history.
+// Sentinel stores sender profiles, window fingerprints, recipient
+// attempts, alerts, and operator overrides. The inline SMTP,
+// delivery, and feedback hooks write individual records quickly.
+// The background tick handles aggregation and clears each window’s
+// fingerprints. A daily cleanup expires recipient attempts.
 
 import (
 	"context"
@@ -239,13 +228,9 @@ func (s *Store) migrateSentinel() error {
 	return nil
 }
 
-// RecordSentinelSubmission upserts the profile row and increments the
-// per-window send counter atomically. Fingerprint is added to the set
-// idempotently; window_total_fingerprints is incremented unconditionally
-// to track total submissions (the ratio against unique drives
-// content_duplication detection).
-//
-// This runs for every accepted SMTP DATA, so the writes use primary keys.
+// RecordSentinelSubmission updates the sender profile and records the
+// message fingerprint in separate statements. Repeated fingerprints
+// share a set entry. Each send still counts toward the total.
 func (s *Store) RecordSentinelSubmission(ctx context.Context, did string, recipients int, fingerprint string, now time.Time) error {
 	if did == "" {
 		return errors.New("sentinel: empty did")

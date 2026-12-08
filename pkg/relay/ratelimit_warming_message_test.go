@@ -10,7 +10,7 @@ import (
 
 // The 429 a sender sees on a per-domain warming reject must explain the
 // warming ramp, not the opaque "domain_hourly limit 2" that confused the
-// locale.at sender (chainlink #1219). Non-warming rejects keep the technical
+// locale.at sender. Non-warming rejects keep the technical
 // form (some tooling parses it).
 func TestRateLimitError_WarmingAwareMessage(t *testing.T) {
 	tests := []struct {

@@ -56,9 +56,9 @@ const (
 	StatusNoDomain = "no_domain"
 )
 
-// Member plan tier constants (chainlink #531). The plan column gates
-// downstream caps (#532), quotas (#533), and warming thresholds (#535).
-// 'self-host' is the default for all members until billing flips a row.
+// Member plan tier constants. The plan column gates downstream caps,
+// quotas, and warming thresholds. 'self-host' is the default for all
+// members until billing flips a row.
 //
 // Add new tiers by appending to ValidMemberPlans below — UpdateMemberPlan
 // validates against that set so the column never receives a typo'd value.
@@ -129,7 +129,7 @@ const (
 // Founding alpha members enrolled before this change keep their stored
 // 100/1000 values — they are grandfathered automatically because lowering
 // these constants only affects NEW member rows; existing rows are never
-// rewritten (chainlink #868). Standard tier is half the founder ceiling:
+// rewritten. Standard tier is half the founder ceiling:
 // 50/hour, 500/day, no monthly cap. The paid lever (post-launch) raises
 // the daily/hourly ceiling + dedicated IP, not a monthly meter.
 const (
@@ -157,13 +157,13 @@ type Member struct {
 	DailyLimit    int
 	// DomainCapOverride is nil when the member uses the default domain limit.
 	DomainCapOverride *int
-	// Plan is the member's billing/feature tier (chainlink #531). One of
-	// the ValidMemberPlans constants. Defaults to PlanSelfHost at INSERT
-	// via the schema column default; downstream caps/quotas/warming
-	// thresholds key off this value (#532, #533, #535).
+	// Plan is the member's billing/feature tier, one of the ValidMemberPlans
+	// constants. Defaults to PlanSelfHost at INSERT via the schema column
+	// default. Downstream caps, quotas, and warming thresholds key off this
+	// value.
 	Plan string
 	// FoundingMember marks a member carrying the permanent founding-seat
-	// entitlement (chainlink #882). The original verified cohort was stamped
+	// entitlement. The original verified cohort was stamped
 	// before FoundingMemberCutoff; later seats require an explicit audited
 	// admin grant. It defaults false for ordinary enrollments.
 	// Cohort identity is intentionally SEPARATE from Plan (billing tier):
@@ -198,7 +198,7 @@ type Member struct {
 	// when no change is in flight.
 	PendingEmail string
 	// WarmingOverride pins the member's warming tier to an explicit
-	// operator-chosen value (chainlink #665 / gitea #1410). One of
+	// operator-chosen value (gitea #1410). One of
 	// "warming", "ramping", "warmed", or "" (no override — the default;
 	// the tier advances by enrollment age via relay.MemberTier). When
 	// set, the override takes precedence in tier/limit resolution; the
@@ -296,7 +296,7 @@ type MemberDomain struct {
 	KeyRegeneratedAt time.Time
 	// WarmingPhase is a free-form label (e.g. "soft-launch",
 	// "ramped", "graduated") tracking where this domain sits in its
-	// reputation-warming curve (chainlink #551). Empty means
+	// reputation-warming curve. Empty means
 	// "derive on read from age" — the warming layer will compute a
 	// phase from WarmStartAt + the current threshold table (#552).
 	WarmingPhase string
@@ -310,7 +310,7 @@ type MemberDomain struct {
 	// ("warming"/"ramping"/"warmed", or "" = none). It takes precedence over
 	// the member-level warming override when resolving the domain's
 	// warming gate, so a single domain can be advanced without touching the
-	// member's other (or future) domains (chainlink #1223).
+	// member's other (or future) domains.
 	WarmingOverride string
 	// HourlyLimitOverride / DailyLimitOverride are optional per-domain send
 	// ceilings. Zero means inherit the account aggregate ceiling. The send path
@@ -334,7 +334,7 @@ type Message struct {
 	DeliveredAt        time.Time
 	ContentFingerprint string
 	// IsTest marks a message as relay-originated test traffic that must
-	// be excluded from every reputation/stats read site (chainlink #910).
+	// be excluded from every reputation/stats read site.
 	// Today's writers: WarmupSender.SendTestEmail and the warmup batch
 	// callback in cmd/relay/admin.go. Real member submissions leave this
 	// at the zero value, so legacy rows (which default to 0) continue to
@@ -385,8 +385,8 @@ type StoreOptions struct {
 }
 
 // NewReadOnly opens the store for read-only querying and does NOT run
-// migrations — for offline tooling (e.g. the CLI bounce export, chainlink
-// #914) that may run alongside the live relay. WAL journal mode means the
+// migrations. Offline tools such as the CLI bounce export can use it
+// alongside the live relay. WAL journal mode means the
 // reader never blocks (or is blocked by) the relay's writes, which is the
 // non-blocking guarantee we need; we open WAL-capable (not URI mode=ro) so
 // SQLite can read frames still resident in the -wal that a pure read-only
@@ -569,6 +569,9 @@ func (s *Store) migrate() error {
 		return err
 	}
 	if complete {
+		if err := s.migrateInboxDomainClaims(); err != nil {
+			return err
+		}
 		return s.migrateApplicationBounces()
 	}
 	if err := s.migrateMailSchema(); err != nil {
@@ -791,6 +794,9 @@ func (s *Store) migrateMailSchema() error {
 	)`); err != nil {
 		return fmt.Errorf("create account receipts: %w", err)
 	}
+	if err := s.migrateInboxDomainClaims(); err != nil {
+		return err
+	}
 	if err := s.migrateSentinelReviews(); err != nil {
 		return err
 	}
@@ -800,7 +806,7 @@ func (s *Store) migrateMailSchema() error {
 	if err := s.migrateApplicationBounces(); err != nil {
 		return err
 	}
-	// Send-test results table (chainlink #433). One row per (domain,
+	// Send-test results table. One row per (domain,
 	// receiver) test send: inserted with sent_at + message_id, then updated
 	// through the admin receiver-result endpoint. The update path auto-flips
 	// warmup_eligible at the DKIM-pass threshold; #433 tracks automatic fetch.
@@ -841,7 +847,7 @@ func (s *Store) migrateMailSchema() error {
 		}
 	}
 
-	// Add is_test column to messages (chainlink #910). Tagged on insert
+	// Add is_test column to messages. Tagged on insert
 	// for relay-originated warmup + dashboard test-sends; every reputation
 	// read site filters is_test=0 so those rows can't poison bounce rate,
 	// complaint rate, or the auto-suspend trigger. Legacy rows default to
@@ -857,7 +863,7 @@ func (s *Store) migrateMailSchema() error {
 		}
 	}
 
-	// Add soft-clear columns to messages (chainlink #912). An operator can
+	// Add soft-clear columns to messages. An operator can
 	// mark a bogus bounce (e.g. a pre-#910 test-send) as cleared with a
 	// captured actor + reason; cleared bounces stop contributing to
 	// reputation stats but stay visible in /admin/bounces?show_cleared=1
@@ -904,12 +910,12 @@ func (s *Store) migrateMailSchema() error {
 	}
 	// Durable label-revocation queue — relay-side member deletes enqueue
 	// here so the labeler-side revoke is eventually-consistent across
-	// labeler outages (chainlink #906). The worker that drains this
+	// labeler outages. The worker that drains this
 	// queue lives in internal/relay/revoke_worker.go.
 	if err := s.migratePendingRevocations(); err != nil {
 		return err
 	}
-	// Durable label-unrevocation queue (chainlink #1005). The mirror of
+	// Durable label-unrevocation queue. The mirror of
 	// pending_revocations: when an authenticated owner re-enrolls a
 	// previously-revoked DID, the relay enqueues an unrevoke here so
 	// the labeler clears the tombstone with retry + backoff. The worker
@@ -939,7 +945,7 @@ func (s *Store) migrateMailSchema() error {
 		return err
 	}
 
-	// Member-facing outbound webhooks (chainlink #482). Persistent
+	// Member-facing outbound webhooks. Persistent
 	// retry queue + per-endpoint config so the dispatcher worker can
 	// survive relay restart without losing in-flight deliveries.
 	if err := s.migrateWebhooks(); err != nil {

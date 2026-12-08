@@ -58,9 +58,8 @@ type EventData struct {
 	// pair, set by the relay for relay_attempt events. It lets downstream
 	// correlation (admin queries today, an SML rule tomorrow) detect the
 	// same message going out under multiple sender DIDs — the classic
-	// signature of a coordinated spam campaign. The correlation rule
-	// itself is explicitly deferred (see chainlink); cross-entity
-	// queries aren't directly expressible in SML yet.
+	// signature of a coordinated spam campaign. The correlation rule is
+	// deferred because SML does not directly support cross-entity queries.
 	ContentFingerprint string `json:"content_fingerprint,omitempty"`
 	// Velocity counters enriched at emit time — no omitempty, 0 is a real value.
 	// Osprey's SML stdlib has no windowed-count primitive, so the relay

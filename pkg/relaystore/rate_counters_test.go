@@ -9,6 +9,30 @@ import (
 	"time"
 )
 
+func TestSendRateCountsWindowRollover(t *testing.T) {
+	s := testStore(t)
+	at := time.Date(2026, 11, 28, 22, 59, 59, 0, time.FixedZone("test", -5*60*60))
+	if err := s.CheckAndIncrementSendRates(t.Context(), "member", "one.example", 3, 20, 100, 100, 1000, at); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CheckAndIncrementSendRates(t.Context(), "member", "two.example", 4, 20, 100, 100, 1000, at); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		at   time.Time
+		want SendRateCounts
+	}{
+		{at, SendRateCounts{Hourly: 7, Daily: 7, DomainHourly: 3, DomainDaily: 3}},
+		{at.Add(time.Second), SendRateCounts{Daily: 7, DomainDaily: 3}},
+		{at.UTC().Truncate(24 * time.Hour).Add(24 * time.Hour), SendRateCounts{}},
+	} {
+		got, err := s.GetSendRateCounts(t.Context(), "member", "one.example", tc.at)
+		if err != nil || got != tc.want {
+			t.Fatalf("at=%s counts=%+v want=%+v err=%v", tc.at, got, tc.want, err)
+		}
+	}
+}
+
 func TestSendRatesStorageFailureRollsBackAllWindows(t *testing.T) {
 	s := testStore(t)
 	at := time.Date(2020, 1, 1, 23, 59, 59, 0, time.UTC)

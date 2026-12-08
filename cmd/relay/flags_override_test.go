@@ -52,7 +52,7 @@ func TestFlagOverride_SetWritesFileAndAudit(t *testing.T) {
 	if got := ov.SnapshotMap()["test_dynamic"]; got.Value == nil || !*got.Value {
 		t.Errorf("override not persisted: %+v", ov.SnapshotMap())
 	}
-	// Durable by default (chainlink #1395): omitting ttl_seconds writes a
+	// Durable by default: omitting ttl_seconds writes a
 	// PERSISTENT override (zero ExpiresAt, never expires).
 	if !ov.SnapshotMap()["test_dynamic"].ExpiresAt.IsZero() {
 		t.Error("default override should be persistent (zero ExpiresAt), not carry a TTL")
@@ -198,7 +198,7 @@ func TestFlagOverridesGet_ReturnsSnapshot(t *testing.T) {
 }
 
 // TestFlagOverride_TTLPolicy pins the durable-by-default write policy
-// (chainlink #1395) for the bearer API:
+// for the bearer API:
 //
 //   - ttl_seconds omitted OR 0  -> PERSISTENT (zero ExpiresAt, never expires),
 //     audit label "until-cleared".

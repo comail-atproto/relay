@@ -2,7 +2,7 @@
 
 package main
 
-// Auth coverage for the HTML operator dashboard (chainlink #1056/#1266).
+// Auth coverage for the HTML operator dashboard.
 //
 // The dashboard gate (requireDashboardAuthWithIdentity) is now atproto-ONLY: a
 // request is granted iff it carries a valid operator-session cookie for a DID

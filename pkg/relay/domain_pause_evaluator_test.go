@@ -104,7 +104,7 @@ func (s *fakePauseStore) addMember(did string, domains ...string) {
 	s.members = append(s.members, m)
 }
 
-// addMemberWithPlan is the per-plan test helper for chainlink #535. The
+// addMemberWithPlan sets the member plan in the test database. The
 // plan-aware evaluator keys its threshold + min-msg maps off
 // member.Plan; existing tests that don't care about tiering continue
 // to use addMember (which leaves Plan empty so the legacy
@@ -564,7 +564,7 @@ func (p *panickyPauseStore) ListMembersWithDomains(ctx context.Context) ([]relay
 	panic("simulated panic from store")
 }
 
-// TestDomainPauseEvaluator_StartSurvivesPanic — chainlink #602. The
+// TestDomainPauseEvaluator_StartSurvivesPanic. The
 // background goroutine spawned by Start must not propagate a panic to
 // the runtime. Pre-fix, Start launched a raw `go e.loop(ctx)` with no
 // recover, so any panic inside loop/EvaluateOnce (e.g. a nil deref in

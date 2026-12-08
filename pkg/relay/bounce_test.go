@@ -227,7 +227,7 @@ func TestGetBounceStats_ExcludesTerminalSoftFailures(t *testing.T) {
 	}
 }
 
-// TestGetBounceStats_ExcludesTestSends pins chainlink #910: relay-originated
+// TestGetBounceStats_ExcludesTestSends checks that relay-originated
 // test-sends that bounce must not count toward a member's bounce rate. A
 // brand-new member whose only "send" is an onboarding diagnostic that hard-
 // bounced previously showed a 100% bounce rate (1/1); only the minimum-sample

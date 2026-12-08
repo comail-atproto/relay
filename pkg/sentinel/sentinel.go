@@ -241,16 +241,14 @@ type Engine struct {
 	runOnce sync.Once
 }
 
-// New returns an Engine ready to start. metrics may be nil for tests;
-// production wiring passes a registered *Metrics from NewMetrics().
+// New returns an engine ready to start. When Sentinel is enabled,
+// initial baseline checks must succeed within five seconds. Production
+// supplies registered metrics. Tests can pass nil.
 //
-// The Matrix webhook sender is constructed here when
-// cfg.AlertWebhookURL is non-empty — its HTTP transport comes from
-// internal/ssrfguard so the relay can't be coerced into POSTing at
-// its own admin endpoints. Empty URL leaves the Dispatcher's sender
-// nil, in which case alerts persist in sentinel_alerts but never
-// egress (the doc's "admin UI always shows all alerts regardless of
-// webhook status" contract).
+// The dispatcher prefers ntfy when its URL and token are configured.
+// Otherwise it uses a configured Matrix webhook. Its guarded HTTP
+// client restricts delivery to permitted targets. With neither sender
+// configured, alerts stay in storage for the operator UI.
 func New(store *relaystore.Store, cfg Config, metrics *Metrics) *Engine {
 	cfg = cfg.withDefaults()
 	if cfg.Enabled {

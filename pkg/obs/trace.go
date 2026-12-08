@@ -19,19 +19,18 @@ import (
 // SetupTracing wires OpenTelemetry tracing for a service.
 //
 // The W3C trace-context + baggage propagator is always installed, so trace
-// context flows across the relay→labeler hop even before a backend exists.
+// context flows across the relay→labeler hop even without a trace backend.
 //
-// A real OTLP/HTTP exporter + batching tracer provider is installed ONLY
-// when COMAIL_OTLP_ENDPOINT is set. When it is unset the global no-op
-// provider is left in place, so otelhttp instrumentation costs nothing —
-// this module is safe to deploy before the backend lands.
+// An OTLP/HTTP exporter and batching tracer provider are installed only
+// when COMAIL_OTLP_ENDPOINT is set. When it is unset, the global no-op
+// provider is left in place, so otelhttp instrumentation costs nothing.
 //
 // Sampling is parent-based with a TraceID-ratio root sampler
 // (COMAIL_TRACE_SAMPLE_RATIO, default 0.1) so high-volume SMTP/HTTP paths
 // are not traced at full rate. Never put member PII (email, DID) in span
 // names or attributes — use domain/message-id/hash.
 //
-// The returned shutdown func flushes buffered spans; call it at process
+// The returned shutdown func flushes buffered spans. Call it at process
 // exit. It is always non-nil and safe to call even in the no-op case.
 func SetupTracing(ctx context.Context, service string) (func(context.Context) error, error) {
 	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
@@ -41,8 +40,8 @@ func SetupTracing(ctx context.Context, service string) (func(context.Context) er
 
 	endpoint := strings.TrimSpace(os.Getenv("COMAIL_OTLP_ENDPOINT"))
 	if endpoint == "" {
-		// No trace backend configured yet (#1458b). Leave the global
-		// no-op tracer provider; spans become cheap no-ops.
+		// No trace backend configured. Leave the global no-op tracer
+		// provider. Spans become cheap no-ops.
 		return func(context.Context) error { return nil }, nil
 	}
 
@@ -79,13 +78,13 @@ func SetupTracing(ctx context.Context, service string) (func(context.Context) er
 const REDACTED = "[redacted]"
 
 // sensitiveSpanAttrs are span attribute keys whose values can carry member
-// PII — request paths like /u/<handle> and query strings that may hold
-// tokens or addresses. otelhttp records these by default; we overwrite
-// them so they never reach the trace backend. Low-cardinality, non-PII
-// dimensions (http.method, http.route, http.status_code, service.name)
-// are kept, which is enough to answer "what is slow/erroring" without
-// exposing who. Wholesale redaction is deliberate: there is no reliable
-// generic way to tell a PII-bearing path from a safe one.
+// PII — client/peer IPs, request paths like /u/<handle>, and query strings
+// that may hold tokens or addresses. otelhttp records these by default. We
+// overwrite them so they never reach the trace backend. Low-cardinality,
+// non-PII dimensions (http.method, http.route, http.status_code,
+// service.name) are kept, which is enough to answer "what is slow/erroring"
+// without exposing who. Wholesale redaction is deliberate: there is no
+// reliable generic way to tell a PII-bearing path from a safe one.
 var sensitiveSpanAttrs = map[attribute.Key]bool{
 	"url.path":    true,
 	"url.query":   true,
@@ -99,9 +98,9 @@ var sensitiveSpanAttrs = map[attribute.Key]bool{
 	"http.client_ip":       true,
 }
 
-// redactingProcessor scrubs sensitive URL attributes at span start. It
-// implements sdktrace.SpanProcessor; only OnStart does work (the span is
-// mutable there), the rest are no-ops.
+// redactingProcessor scrubs sensitive span attributes and HTTP span names
+// at span start. It implements sdktrace.SpanProcessor. Only OnStart does
+// work (the span is mutable there), and the other methods are no-ops.
 type redactingProcessor struct{}
 
 func (redactingProcessor) OnStart(_ context.Context, s sdktrace.ReadWriteSpan) {

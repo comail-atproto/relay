@@ -35,10 +35,9 @@ type WarmupSender struct {
 	// proves that Comail itself owns a domain. An empty map fails closed.
 	ownedSenderDomains map[string]struct{}
 	// verpSigner produces the HMAC-authenticated VERP Return-Path for
-	// warmup sends (chainlink #1370 C2 / #1087). It MUST be the same signer
-	// the inbound port-25 server verifies with, otherwise warmup bounces
-	// fail ParseAndVerify. Nil falls back to the legacy unsigned format
-	// (tests / legacy wiring).
+	// warmup sends. It MUST be the same signer the inbound port-25 server
+	// verifies with, otherwise warmup bounces fail ParseAndVerify. Nil
+	// falls back to the legacy unsigned format (tests and legacy wiring).
 	verpSigner *VERPSigner
 
 	// store is optional. When set, every warming lane loads
@@ -50,14 +49,14 @@ type WarmupSender struct {
 	insertMessage func(ctx context.Context, did, from, to, msgID string) (int64, error)
 	incrSendCount func(ctx context.Context, did string)
 
-	// domainPauseCheck reports whether a given sending domain is paused
-	// (chainlink #419). When non-nil and returns paused=true, SendOne and
+	// domainPauseCheck reports whether a given sending domain is paused.
+	// When non-nil and returns paused=true, SendOne and
 	// SendBatch skip the send and return an empty WarmupResult with no
 	// error. nil disables the gate (legacy callers continue to send).
 	domainPauseCheck func(ctx context.Context, domain string) (paused bool, reason string, err error)
 
 	// warmupEligibilityCheck reports whether a given sending domain is
-	// cleared for warmup sends (chainlink #433). False means the
+	// cleared for warmup sends. False means the
 	// send-test gate hasn't passed yet (new enrollment that hasn't been
 	// flipped by ops, or receiver evidence has not auto-flipped it). SendOne / SendBatch skip the send in that case
 	// — empty WarmupResult, no error. nil callback disables the gate
@@ -70,7 +69,7 @@ type WarmupSender struct {
 	safetyPolicyCheck func(ctx context.Context, did, domain string) error
 
 	// destinationBreaker blocks warmup sends to recipient domains that
-	// are repeatedly bouncing (chainlink #764). Fed by the delivery
+	// are repeatedly bouncing. Fed by the delivery
 	// handler; nil disables the gate.
 	destinationBreaker *DestinationCircuitBreaker
 }
@@ -89,7 +88,7 @@ type WarmupConfig struct {
 	// this path and remain available to the customer who owns the domain.
 	OwnedSenderDomains []string
 	// VERPSigner signs warmup bounce Return-Paths with the same key the
-	// inbound server verifies against (chainlink #1370 C2 / #1087). Nil
+	// inbound server verifies against. Nil
 	// falls back to the legacy unsigned VERP format.
 	VERPSigner    *VERPSigner
 	InsertMessage func(ctx context.Context, did, from, to, msgID string) (int64, error)
@@ -97,13 +96,13 @@ type WarmupConfig struct {
 
 	// DomainPauseCheck is optional. When supplied, warmup sends consult
 	// it before dispatching to skip domains that have been paused for
-	// reputation reasons (chainlink #419 foundation). Wire to
+	// reputation reasons. Wire to
 	// `(*relaystore.Store).GetDomainPauseInfo`.
 	DomainPauseCheck func(ctx context.Context, domain string) (paused bool, reason string, err error)
 
 	// WarmupEligibilityCheck is optional. When supplied, warmup sends
 	// consult it before dispatching to skip domains that haven't
-	// cleared the send-test gate (chainlink #433). Wire to
+	// cleared the send-test gate. Wire to
 	// `(*relaystore.Store).IsWarmupEligible`.
 	WarmupEligibilityCheck func(ctx context.Context, domain string) (eligible bool, err error)
 
@@ -113,7 +112,7 @@ type WarmupConfig struct {
 	SafetyPolicyCheck func(ctx context.Context, did, domain string) error
 
 	// DestinationBreaker is optional. When supplied, warmup sends skip
-	// recipient domains whose circuit breaker is open (chainlink #764).
+	// recipient domains whose circuit breaker is open.
 	DestinationBreaker *DestinationCircuitBreaker
 }
 
@@ -231,7 +230,7 @@ func (w *WarmupSender) SendOne(ctx context.Context, did string, recipientIdx int
 		return nil, err
 	}
 
-	// Pause gate (chainlink #419). Skip silently — the scheduler will
+	// Pause gate. Skip silently — the scheduler will
 	// pick a different member next tick, and we don't want to surface a
 	// hard error on a deliberate operator/automatic pause.
 	if w.domainPauseCheck != nil {
@@ -250,7 +249,7 @@ func (w *WarmupSender) SendOne(ctx context.Context, did string, recipientIdx int
 		}
 	}
 
-	// Send-test gate (chainlink #433). New enrollments default to
+	// Send-test gate. New enrollments default to
 	// warmup_eligible=0 until ops flips it or distinct receiver evidence
 	// with dkim=pass reaches the auto-flip threshold. Skip-and-log when
 	// ineligible. Same fail-open-on-error semantics as the pause gate:
@@ -323,7 +322,7 @@ func (w *WarmupSender) SendBatch(ctx context.Context, did string) (*WarmupResult
 		return nil, err
 	}
 
-	// Pause gate (chainlink #419). Same semantics as SendOne: skip
+	// Pause gate. Same semantics as SendOne: skip
 	// silently on pause, log on transient lookup failure and continue.
 	if w.domainPauseCheck != nil {
 		paused, reason, err := w.domainPauseCheck(ctx, domain.Domain)
@@ -337,7 +336,7 @@ func (w *WarmupSender) SendBatch(ctx context.Context, did string) (*WarmupResult
 		}
 	}
 
-	// Send-test gate (chainlink #433 phase 1). Same semantics as SendOne.
+	// Send-test gate. Same semantics as SendOne.
 	if w.warmupEligibilityCheck != nil {
 		eligible, err := w.warmupEligibilityCheck(ctx, domain.Domain)
 		if err != nil {
@@ -574,13 +573,13 @@ func warmupTemplates() []warmupTemplate {
 }
 
 // SendTestEmail sends a single test email from test@<domain> to
-// <recipient> on behalf of the member DID (chainlink #418). Uses the
+// <recipient> on behalf of the member DID. Uses the
 // same DKIM signing + queueing pipeline as warmup sends. The message
 // uses a fixed template so the member can't customize the body (spam
 // mitigation).
 //
 // Returns the Message-ID assigned to the outbound message so receiver
-// evidence can be correlated to the exact send (chainlink #433). Empty string is
+// evidence can be correlated to the exact send. Empty string is
 // returned alongside the error if the send failed before a message
 // was built.
 func (w *WarmupSender) SendTestEmail(ctx context.Context, did, domain, recipient string) (string, error) {
@@ -665,22 +664,19 @@ func buildWarmupMessage(from, to, msgID string, t warmupTemplate) string {
 // to route the delivery result to handleSharedPlatformWarmup.
 const operatorWarmupDID = "did:operator:comail-at-warmup"
 
-// SendOperatorBatch warms the shared-platform domain (the operator relay
-// domain) directly, without going through the our-domain drip path. Same seed
-// addresses, same queue — just signs operator-only (single-domain DKIM, no
-// dual signature, no per-DID secondary domain) and skips the memberLookup /
-// pause / eligibility gates which exist to protect owned DID sending domains,
-// not the relay's own shared platform.
+// SendOperatorBatch warms the shared-platform domain (the operator
+// relay domain) directly, without going through the our-domain drip
+// path. It uses the same seed addresses and queue, signs operator-only
+// (single-domain DKIM, no dual signature, no per-DID secondary domain),
+// and skips the memberLookup, pause, and eligibility gates that
+// protect owned DID sending domains rather than the shared platform.
 //
-// Chainlink #569a (the simplified variant). Original spec routed all
-// shared-platform mail through the warming pipeline with auto-pause; this
-// version keeps the shared-platform domain's reputation warm to the seed
-// addresses without touching the much-larger transactional-send path.
+// This keeps the shared-platform domain's reputation warm to the seed
+// addresses without touching the transactional-send path.
 //
-// Returns a WarmupResult with per-recipient sent/failed counts. Errors
-// from the seed loop are aggregated into result.Errors so a slow MX
-// doesn't fail the whole batch — partial success is acceptable on a
-// warming run.
+// It returns a WarmupResult with per-recipient sent and failed counts.
+// Errors from the seed loop are aggregated into result.Errors so a
+// slow MX does not fail the whole batch.
 func (w *WarmupSender) SendOperatorBatch(ctx context.Context) (*WarmupResult, error) {
 	if w.operatorDKIMDomain == "" {
 		return nil, fmt.Errorf("operator DKIM domain not configured")

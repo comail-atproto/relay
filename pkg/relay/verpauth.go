@@ -4,7 +4,7 @@ package relay
 
 // VERPSigner produces and verifies HMAC-authenticated VERP bounce addresses.
 //
-// Background: the plain VERP format (chainlink #1370 C2) embeds the member
+// Background: the plain VERP format embeds the member
 // hash as hex(sha256(DID)[:8]) — no secret, no expiry. Because DIDs are
 // public atproto identifiers, any attacker can compute any member's hash and
 // send a forged bounce to bounces+<memberHash>+<anything>@atmos.email, which

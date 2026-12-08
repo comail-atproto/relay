@@ -26,7 +26,7 @@ func configureConsoleDomainPolicy(api *admin.API, cfg *RelayConfig, labels *rela
 		MarqueDetector:       marqueReader,
 		RelayPublicIP:        cfg.RelayPublicIP,
 	}
-	if cfg.LabelerAdminToken != "" {
+	if cfg.LabelerURL != "" && cfg.LabelerAdminToken != "" {
 		deps.LabelReverifier = labels
 	}
 	api.SetConsoleDomainDependencies(deps)

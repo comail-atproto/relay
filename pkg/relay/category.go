@@ -12,51 +12,34 @@ import (
 // MessageCategory classifies an outbound message for List-Unsubscribe and
 // suppression-list policy decisions.
 //
-// Why this exists: the original implementation applied List-Unsubscribe
-// and the suppression-list to every message uniformly. That's correct for
-// bulk/marketing mail (RFC 8058 + Gmail bulk-sender rules) but actively
-// hostile for user-initiated transactional flows like login links and
-// password-reset OTPs — a stray click on Unsubscribe locks the user out
-// of their own auth flow because future deliveries are silently dropped.
+// A list unsubscribe should stop newsletters while still allowing a
+// password reset or sign-in link the recipient just requested.
 type MessageCategory string
 
 const (
-	// User-initiated transactional. The recipient just typed their own
-	// address into a form expecting this exact email; List-Unsubscribe
-	// and the suppression list both work against their interest.
+	// The recipient requested this message as part of an account action.
 	CategoryLoginLink     MessageCategory = "login-link"
 	CategoryPasswordReset MessageCategory = "password-reset"
 	CategoryOTP           MessageCategory = "mfa-otp"
 	CategoryVerification  MessageCategory = "verification"
 
-	// List-mail. List-Unsubscribe is mandatory and the suppression list
-	// is enforced. These are the only two categories the relay treats as
-	// list mail. A sender who omits the header does NOT land here — they
-	// get CategoryDefault, which is a distinct policy (see below).
+	// List mail uses one-click unsubscribe headers and the full suppression list.
 	CategoryBulk      MessageCategory = "bulk"
 	CategoryBroadcast MessageCategory = "broadcast"
 
-	// CategoryDefault is the fallback applied when the X-Atmos-Category
-	// header is missing or unrecognized. Empty string — untagged mail
-	// does NOT get List-Unsubscribe, matching industry standard (Resend,
-	// Postmark transactional stream, SES). Senders who want unsubscribe
-	// machinery explicitly tag with bulk or broadcast.
-	//
-	// Untagged mail IS still subject to the suppression list. Declining
-	// to label a message is not consent to re-mail someone who already
-	// unsubscribed, so the absence of a header cannot widen who the
-	// member may reach. Suppression evidence is checked for every category.
+	// CategoryDefault is the fallback for a missing or unknown category.
+	// Untagged mail gets no List-Unsubscribe header. All suppression reasons,
+	// including a prior unsubscribe, still apply.
 	CategoryDefault MessageCategory = ""
 )
 
 // CategoryHeader is the SMTP header senders set to choose policy.
 const CategoryHeader = "X-Atmos-Category"
 
-// IsUserInitiatedTransactional returns true for categories where the
-// recipient just took an action expecting this email (login, password
-// reset, OTP, address verification). Such mail SHOULD NOT carry
-// List-Unsubscribe and SHOULD NOT be suppressed by prior unsub clicks —
-// both behaviors break the auth/login flow the recipient just initiated.
+// IsUserInitiatedTransactional reports whether the category covers a message
+// the recipient just requested. These categories omit List-Unsubscribe and
+// bypass entries caused only by an unsubscribe. All other suppression reasons
+// still apply.
 func (c MessageCategory) IsUserInitiatedTransactional() bool {
 	switch c {
 	case CategoryLoginLink, CategoryPasswordReset, CategoryOTP, CategoryVerification:
@@ -75,11 +58,9 @@ func (c MessageCategory) MetricLabel() string {
 	return string(c)
 }
 
-// FeedbackIDValue returns the category string the relay stamps into the
-// Feedback-ID header so receivers (Gmail in particular) can route
-// complaints by category. User-initiated transactional categories all
-// collapse to "transactional" — receivers don't need our internal
-// distinction, and exposing it would leak product detail.
+// FeedbackIDValue returns the category in the Feedback-ID header. Providers
+// that report feedback can group it by this value. The relay uses
+// "transactional" for all user-initiated categories and for untagged mail.
 func (c MessageCategory) FeedbackIDValue() string {
 	if c.IsUserInitiatedTransactional() {
 		return "transactional"
@@ -106,12 +87,7 @@ func (c MessageCategory) RequiresUnsubscribe() bool {
 // MessageCategory, falling back to CategoryDefault when the header is
 // missing or unrecognized.
 //
-// The allowlist is strict on purpose: anything outside the recognized
-// set collapses to CategoryDefault instead of being honored, so a typo
-// or a hostile sender cannot invent a novel category name and have the
-// relay act on it. CategoryDefault sits on the restrictive side of the
-// suppression decision: an unrecognized value cannot claim the
-// unsubscribe-only exception reserved for recognized transactional categories.
+// The fallback keeps unrecognized values from bypassing unsubscribe entries.
 func ParseCategory(data []byte) MessageCategory {
 	r := textproto.NewReader(bufio.NewReader(bytes.NewReader(data)))
 	hdr, err := r.ReadMIMEHeader()

@@ -9,10 +9,9 @@ package relay
 // publish latency at our low message rate.
 //
 // Consumer contract:
-//   - GroupID "atmos-relay-events" so Kafka tracks committed offsets
-//     server-side. We ALSO seek from the store on startup (store is
-//     the source of truth); Kafka commits are a secondary safety net
-//     for auto-rebalance.
+//   - Kafka resumes from the committed offset for "atmos-relay-events".
+//     If none exists, it starts at the earliest available offset. The
+//     store's last offset is logged for comparison.
 //   - Reads are idempotent on kafka_offset at the store layer, so a
 //     rebalance that re-delivers a batch is a no-op.
 //   - The topic is required to have exactly one partition. Offsets are scoped
@@ -240,10 +239,8 @@ func (c *OspreyEventConsumer) Run(ctx context.Context) error {
 		}
 	}
 
-	// Record the store's last-seen offset for operator visibility. Kafka
-	// tracks the committed offset for the consumer group server-side, so
-	// the actual seek happens automatically; this log line documents
-	// what we'd rewind to if Kafka's committed offset were wiped.
+	// Log the last stored offset for operators. Kafka manages where to
+	// resume reading independently.
 	if last, err := c.store.LastKafkaOffset(ctx); err != nil {
 		log.Printf("relay_events.consumer.last_offset_error: error=%v", err)
 	} else {
@@ -258,8 +255,8 @@ func (c *OspreyEventConsumer) Run(ctx context.Context) error {
 				return nil
 			}
 			// Transient error — back off briefly, then keep looping.
-			// The counter is the alertable Kafka-unreachability signal
-			// (chainlink #812); it only moves on real read failures, so
+			// The counter is the alertable Kafka-unreachability signal.
+			// It only moves on real read failures, so
 			// a sustained rate pages without idle-traffic false alarms.
 			log.Printf("relay_events.consumer.read_error: error=%v", err)
 			if c.metrics != nil {

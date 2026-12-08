@@ -2,7 +2,7 @@
 
 package main
 
-// Sliding-refresh tests for the operator dashboard gate (chainlink #1816). The
+// Sliding-refresh tests for the operator dashboard gate. The
 // refresh re-mints the operator cookie ONLY after Verify + OperatorRole have
 // both already passed, and only when the ticket is past half its lifetime — it
 // never grants a session that did not already authenticate. These tests drive

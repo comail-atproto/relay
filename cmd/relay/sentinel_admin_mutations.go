@@ -553,9 +553,9 @@ type sentinelUnblockResponse struct {
 
 // sentinelDIDMutationRouter dispatches /admin/sentinel/{did} traffic.
 // GETs go to the inspection handler (profile lookup); POSTs whose
-// trailing segment is /override or /escalate go to the matching
-// mutation handler. Anything else returns 404 so a typo in the action
-// segment doesn't silently fall through to a GET-only handler that
+// trailing segment is /override, /escalate, or /unblock go to the
+// matching mutation handler. Unknown POST action segments return 404
+// so a typo doesn't silently fall through to a GET-only handler that
 // would 405.
 //
 // The CSRF middleware is wrapped around this router (not the inner

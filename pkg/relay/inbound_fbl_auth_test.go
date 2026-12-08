@@ -2,7 +2,7 @@
 
 package relay
 
-// Tests for FBL authenticity gate (chainlink #1370 C1).
+// Tests for FBL authenticity gate.
 //
 // Attack scenario pinned here:
 //   An attacker crafts a valid multipart/report ARF message with

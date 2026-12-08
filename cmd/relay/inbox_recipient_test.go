@@ -56,7 +56,7 @@ func TestInboxRecipientConfigurationIsOptIn(t *testing.T) {
 	}
 }
 
-func TestInboxRecipientConfigurationRequiresDomains(t *testing.T) {
+func TestInboxRecipientConfigurationDomains(t *testing.T) {
 	const token = "synthetic-inbox-classifier-token-00000000"
 	directory := t.TempDir()
 	tokenFile := filepath.Join(directory, "token")
@@ -71,8 +71,22 @@ func TestInboxRecipientConfigurationRequiresDomains(t *testing.T) {
 			{Domain: "comail.at", Address: "127.0.0.1:2525", TLSServerName: "inbox.comail.at"},
 		},
 	}
-	server := relay.NewInboundServer(relay.InboundConfig{Domain: "atmos.email"}, nil, nil)
-	if err := configureInboxRecipient(server, cfg); err == nil {
-		t.Fatal("classifier accepted without an explicit list of domains")
+	for _, tc := range []struct {
+		name    string
+		domains []string
+		valid   bool
+	}{
+		{"missing", nil, false},
+		{"exact", []string{"example.test"}, true},
+		{"dynamic", []string{"*"}, true},
+		{"mixed", []string{"*", "example.test"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg.InboxRecipientDomains = tc.domains
+			server := relay.NewInboundServer(relay.InboundConfig{Domain: "atmos.email"}, nil, nil)
+			if err := configureInboxRecipient(server, cfg); (err == nil) != tc.valid {
+				t.Fatalf("configure classifier: %v, valid=%v", err, tc.valid)
+			}
+		})
 	}
 }

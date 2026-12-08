@@ -2,7 +2,7 @@
 
 package relay
 
-// Integration proof (chainlink #933) that chains exactly what the send path
+// Integration proof that chains exactly what the send path
 // does: WarmingLimitsForPolicy(domain.created_at) -> CheckBatchAndRecordSend.
 // It demonstrates the load-bearing safety property end-to-end at the limiter
 // boundary: a brand-new (cold) domain on an old, fully-warmed account is gated

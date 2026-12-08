@@ -2,8 +2,7 @@
 
 package main
 
-// Tests for the alias forward-bounce store glue (chainlink #1100 part
-// 4/5, gitea #1428): newAliasBounceRecorder adapts
+// Tests for alias forward-bounce storage (Gitea #1428). newAliasBounceRecorder adapts
 // relaystore.IncrementAliasBounce into the alias-bounce handler the
 // inbound server fires on a verified alias VERP bounce. Record + surface
 // only — no auto-disable, no threshold logic. Best-effort posture: store

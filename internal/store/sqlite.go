@@ -220,11 +220,9 @@ func (s *Store) migrateAttestationLifecycle() error {
 		return nil // columns already existed → backfill already ran on a prior open
 	}
 
-	// Backfill the lifecycle projection from the legacy verified bool, run
-	// exactly once (only when this open actually added columns):
-	//   verified=1 → status='verified'
-	//   verified=0 → status='pending', next_check_at='' (due immediately, so
-	//                the reconciler heals currently-stuck domains on first tick)
+	// Backfill lifecycle columns from the legacy verified bool once when added:
+	//   verified=1 -> status='verified'
+	//   verified=0 -> status='pending', next_check_at='' (due immediately for the reconciler)
 	if _, err := s.db.Exec(
 		`UPDATE attestations SET status = 'verified' WHERE verified = 1`,
 	); err != nil {
@@ -532,14 +530,12 @@ func scanAttestationFrom(sc scanner) (*Attestation, error) {
 	return &a, nil
 }
 
-// DueAttestations returns every attestation the reconciler should evaluate at
-// `now`: rows whose next_check_at is empty (due immediately) or whose stored
-// RFC3339 timestamp is at or before now. Backed by idx_attestations_next_check_at.
+// DueAttestations returns attestations the reconciler should evaluate at now:
+// rows with an empty next_check_at (due immediately) or an RFC3339 timestamp at or before now.
+// Backed by idx_attestations_next_check_at.
 //
-// The comparison is lexicographic on the RFC3339 strings, which is sound
-// because all timestamps are written in UTC ("Z") with formatTime — fixed
-// width, fixed offset, so string order equals chronological order. The empty
-// string sorts before any real timestamp, so the OR clause is belt-and-suspenders.
+// Lexicographic comparison on RFC3339 strings is sound because formatTime writes
+// fixed-width UTC ("Z") timestamps. Empty strings sort before any timestamp.
 func (s *Store) DueAttestations(ctx context.Context, now time.Time) ([]Attestation, error) {
 	nowStr := formatTime(now.UTC())
 	rows, err := s.db.QueryContext(ctx,

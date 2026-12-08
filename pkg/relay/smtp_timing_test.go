@@ -16,7 +16,7 @@ import (
 // SMTP AUTH path takes statistically indistinguishable time on the
 // "unknown DID" branch and the "known DID, wrong API key" branch.
 //
-// Threat (chainlink #592 / CR-6): without a bcrypt-shaped CPU burn on
+// Threat CR-6 concerns the bcrypt work on
 // the unknown-DID path, an attacker with SMTP submission access can
 // enumerate registered DIDs by timing AUTH responses — known DIDs
 // return ~100ms (bcrypt verify against the stored hash) and unknown

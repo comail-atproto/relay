@@ -121,7 +121,7 @@ func TestFlagFlipUI_TTLInvalidRejects(t *testing.T) {
 
 // TestFlagFlipUI_TTLEmptyDefaultsToPersistent verifies that omitting the ttl
 // field writes a PERSISTENT override (zero ExpiresAt, never expires) — the
-// durable-by-default policy (chainlink #1395). A finite 24h/7d/30d lifetime is
+// durable-by-default policy. A finite 24h/7d/30d lifetime is
 // opt-in via the Override duration selector.
 func TestFlagFlipUI_TTLEmptyDefaultsToPersistent(t *testing.T) {
 	h, path, _ := testFlipHandler(t)

@@ -10,7 +10,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"net/mail"
 	"os"
@@ -38,6 +37,10 @@ type RelayConfig struct {
 	// Inbox alias-sender authority. Both empty keeps Relay to the exact Inbox mailbox.
 	InboxAliasSenderSocket    string `json:"inboxAliasSenderSocket,omitempty"`
 	InboxAliasSenderTokenFile string `json:"inboxAliasSenderTokenFile,omitempty"`
+
+	InboxDomainSigningSocket      string `json:"inboxDomainSigningSocket,omitempty"`
+	InboxDomainSigningTokenFile   string `json:"inboxDomainSigningTokenFile,omitempty"`
+	InboxDomainProvisionTokenFile string `json:"inboxDomainProvisionTokenFile,omitempty"`
 	// Environment is production (also the empty default) or staging. Staging
 	// disables SMTP delivery and requires the host and marker checks.
 	Environment string `json:"environment,omitempty"`
@@ -120,7 +123,8 @@ type RelayConfig struct {
 	PDSSubmissionRelayTokenFile string `json:"pdsSubmissionRelayTokenFile,omitempty"`
 
 	// Labeler
-	LabelerURL string `json:"labelerURL"` // XRPC URL for label checks
+	// LabelerURL selects XRPC label checks. Only trusted HTTP-only staging may omit it.
+	LabelerURL string `json:"labelerURL"`
 	// LabelerAdminURL selects internal /admin RPCs, falling back to LabelerURL.
 	// Use an internal host because public labeler hosts reject /admin routes.
 	LabelerAdminURL string `json:"labelerAdminURL"`
@@ -442,11 +446,9 @@ type StagingOAuthClient struct {
 	// "example-staging" → /.well-known/example-staging-client-metadata.json
 	Slug string `json:"slug"`
 
-	// RedirectURI is the redirect URI for new requests.
-	// The PDS browser-redirects the user here after auth. Must be
-	// reachable by the user's browser (private network URL is fine since the
-	// browser is on the private network; the PDS itself does not need to
-	// reach this URL).
+	// RedirectURI is the OAuth callback for new requests.
+	// The PDS redirects the user's browser here after auth, so the URL only
+	// needs to be reachable from the browser (including over a private network).
 	RedirectURI string `json:"redirectUri"`
 	// LegacyRedirectURI remains advertised while old callbacks are pending.
 	LegacyRedirectURI string `json:"legacyRedirectUri,omitempty"`
@@ -706,8 +708,8 @@ func loadConfigWithChecks(path string, checks stagingChecks) (*RelayConfig, erro
 	if cfg.InboundAddr == "" {
 		cfg.InboundAddr = ":25"
 	}
-	if cfg.LabelerURL == "" {
-		log.Fatalf("labelerURL is required (set in config or LABELER_URL env var)")
+	if cfg.LabelerURL == "" && !(cfg.IsStaging() && cfg.hasLoopbackPublicHTTP()) {
+		return nil, errors.New("labelerURL is required (set in config or LABELER_URL env var)")
 	}
 	if cfg.HourlyLimit == 0 {
 		cfg.HourlyLimit = 100

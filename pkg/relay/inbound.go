@@ -111,45 +111,28 @@ type ReplyForwarder interface {
 	Forward(ctx context.Context, origFrom, to string, data []byte) error
 }
 
-// EnvelopeSenderForwarder is an optional extension of ReplyForwarder for
-// callers that need to set the outbound envelope sender verbatim instead
-// of having it SRS-derived from the inbound MAIL FROM. The alias forward
-// path (chainlink #1100 part 4/5) uses it to stamp a signed alias VERP
-// token as the Return-Path so a bounce of the forward attributes back to
-// the alias id. Forwarders that don't implement it (or sessions without a
-// VERPSigner) keep the part-2/5 SRS behaviour.
+// EnvelopeSenderForwarder lets a caller supply the outbound envelope sender.
+// Alias forwarding uses a signed return path so a later bounce can be
+// attributed to the alias. Other forwarders keep the SRS return path.
 type EnvelopeSenderForwarder interface {
 	ForwardWithEnvelopeSender(ctx context.Context, envelopeSender, to string, data []byte) error
 }
 
-// AliasResolver resolves a recipient (localpart, domain) — both already
-// lowercased — to an alias-forwarding target (chainlink #1100 part 2/5).
-// ok=false means "no live alias": implementations MUST return the same
-// zero values for unknown, disabled, and revoked aliases (and for any
-// internal error, failing closed) so the inbound path cannot become an
-// alias-existence oracle (chainlink #1081). aliasID and ownerDID are
-// carried through for the post-forward touch callback and the audit log.
+// AccountAliasResolver looks up an alias for a lowercased recipient.
+// Unknown, disabled and revoked aliases return the same miss. A routing
+// error is separate so SMTP can ask the sender to retry.
 //
-// A catch-all alias (localpart='*') matches recipients without an exact alias.
-// System routes classify before aliases, so catch-alls cannot shadow them.
-// targetType is 'email' (forward to target) or 'webhook' (enqueue to
-// webhookEndpointID). The resolver must reject disabled or revoked records.
+// Exact aliases take precedence over catch-all aliases. System routes are
+// checked first. A match gives either mailbox targets or a webhook endpoint,
+// plus the alias and owner IDs used by routing and auditing.
 type AccountAliasResolver func(ctx context.Context, localpart, domain string) (target string, aliasID int64, ownerDID string, targetType string, webhookEndpointID int64, ok bool, err error)
 
 type AliasResolver func(ctx context.Context, localpart, domain string) (target string, aliasID int64, ownerDID string, targetType string, webhookEndpointID int64, ok bool)
 
-// WebhookEnqueuer accepts-then-queues an inbound message for webhook
-// delivery (chainlink #1528 P3). The relay calls this when an alias
-// resolves to a webhook target instead of forwarding through the SMTP
-// forwarder. payload is the raw RFC 5322 bytes as received by the SMTP
-// DATA handler (post loop-marker/hop guard, pre any prepended trace
-// headers — exactly the bytes the forwarder receives). authResults
-// carries whatever SPF/DKIM/DMARC summary the inbound pipeline already
-// computed (the relay's inbound path produces none today, so this is ""
-// — do NOT recompute). A nil WebhookEnqueuer (SetWebhookEnqueuer never
-// called) leaves webhook aliases fail-closed: aliasFallback treats them
-// as misses, byte-identical to a disabled alias (no oracle, chainlink
-// #1081).
+// WebhookEnqueuer saves mail for a webhook alias. The payload is the original
+// RFC 5322 message after loop checks, before forwarding trace headers.
+// Pass through any existing authentication summary. The current inbound
+// path leaves it empty.
 type WebhookEnqueuer func(ctx context.Context, endpointID, aliasID int64, payload []byte, envelopeFrom, envelopeTo, authResults string) error
 
 // WebhookPayloadSizeCap is the maximum payload size for an enqueued
@@ -170,6 +153,7 @@ type InboundMetrics interface {
 	// classification (e.g. rate-limited). reason is a short stable
 	// identifier ("rate_limit", ...) suitable for a Prometheus label.
 	RecordRejected(reason string)
+	RecordInboxRecipientLookup(outcome string)
 	RecordFBLRecipientResolution(result string)
 	RecordSuppression(source string)
 }
@@ -278,7 +262,7 @@ type InboundServer struct {
 	bounceReplayGuard      BounceReplayGuard
 	onBounceAddressFailure func(ctx context.Context, memberDID, recipient, status, details string)
 
-	// Alias-forwarding fallback (chainlink #1100 part 2/5, gitea #1426).
+	// Alias-forwarding fallback (gitea #1426).
 	// aliasGate is evaluated per recipient AFTER every existing route has
 	// missed; only when it returns true is aliasResolver consulted. All
 	// three are nil by default (feature entirely absent — classification
@@ -290,15 +274,14 @@ type InboundServer struct {
 	onAliasForwarded func(ctx context.Context, aliasID int64)
 
 	// onAliasBounce fires when a bounce DSN arrives at a VERIFIED alias
-	// VERP token (chainlink #1100 part 4/5) while the alias gate is on.
+	// VERP token while the alias gate is on.
 	// Wired to relaystore.IncrementAliasBounce — record + surface only,
 	// no auto-disable. nil means alias bounces are logged and dropped.
 	// Configure via SetAliasBounceHandler.
 	onAliasBounce func(ctx context.Context, aliasID int64)
 
 	// webhookEnqueuer accepts-then-queues an inbound message for webhook
-	// delivery when an alias resolves to a webhook target (chainlink
-	// #1528 P3). nil (SetWebhookEnqueuer never called) leaves webhook
+	// delivery when an alias resolves to a webhook target. A nil enqueuer leaves webhook
 	// aliases fail-closed: aliasFallback treats them as misses
 	// (byte-identical to a disabled alias — no oracle). The queue
 	// accessors from P1 are the relay's only output channel; the P2
@@ -311,6 +294,7 @@ type InboundServer struct {
 	downstreamRoutes      map[string]DownstreamSMTPRoute
 	downstreamRouteLookup func(string) (DownstreamSMTPRoute, bool, error)
 	inboxRecipientLookup  func(context.Context, string) (InboxRecipientState, error)
+	inboxRecipientSlots   chan struct{}
 	inboxRecipientRoute   DownstreamSMTPRoute
 	inboxRecipientDomains map[string]bool
 	downstreamDelivery    func(context.Context, DownstreamSMTPRoute, string, string, []byte) error
@@ -417,7 +401,13 @@ const (
 	InboxRecipientIneligible InboxRecipientState = "ineligible"
 )
 
-// SetInboxRecipientLookup enables the classifier only for the listed domains.
+const (
+	maxInboxLookupsPerSession = 100
+	maxConcurrentInboxLookups = 16
+)
+
+// SetInboxRecipientLookup enables the classifier for the listed domains.
+// A sole "*" checks all domains without an existing Relay route.
 func (s *InboundServer) SetInboxRecipientLookup(route DownstreamSMTPRoute, domains []string, lookup func(context.Context, string) (InboxRecipientState, error)) error {
 	if lookup == nil {
 		return errors.New("missing Inbox recipient lookup")
@@ -430,6 +420,10 @@ func (s *InboundServer) SetInboxRecipientLookup(route DownstreamSMTPRoute, domai
 	}
 	allowed := make(map[string]bool, len(domains))
 	for _, domain := range domains {
+		if domain == "*" && len(domains) == 1 {
+			allowed[domain] = true
+			continue
+		}
 		if !validDownstreamName(domain) || domain == strings.ToLower(s.domain) || domain == route.Domain || allowed[domain] {
 			return fmt.Errorf("invalid or duplicate inbox recipient domain %q", domain)
 		}
@@ -438,6 +432,7 @@ func (s *InboundServer) SetInboxRecipientLookup(route DownstreamSMTPRoute, domai
 	s.inboxRecipientRoute = route
 	s.inboxRecipientDomains = allowed
 	s.inboxRecipientLookup = lookup
+	s.inboxRecipientSlots = make(chan struct{}, maxConcurrentInboxLookups)
 	return nil
 }
 
@@ -457,8 +452,8 @@ func (s *InboundServer) SetDownstreamSMTPRoutes(routes []DownstreamSMTPRoute) er
 	return nil
 }
 
-// SetAliasBounceHandler wires the alias forward-bounce recorder
-// (chainlink #1100 part 4/5). h fires with the alias row id after a
+// SetAliasBounceHandler wires the alias forward-bounce recorder.
+// h fires with the alias row id after a
 // bounce DSN arrives at a signed alias VERP token that passed the SAME
 // VERPSigner.ParseAndVerify gate member bounces pass, and only while the
 // aliasGate installed via SetAliasForwarding reports the flag on. The
@@ -477,23 +472,11 @@ func (s *InboundServer) SetApplicationBounceHandler(h func(context.Context, stri
 	s.onApplicationBounce = h
 }
 
-// SetWebhookEnqueuer wires the accept-then-queue path for webhook-targeted
-// aliases (chainlink #1528 P3). When an alias resolves to a webhook target
-// (target_type='webhook'), the relay calls enqueuer instead of forwarding
-// through the SMTP pipeline. The SMTP transaction 250s once the delivery
-// row is written (accept-then-queue — mirror where forwarding accepts).
-//
-// The enqueuer is the P1 queue accessor (relaystore.EnqueueInboundWebhookDelivery)
-// wrapped by cmd/relay; the relay package never imports relaystore. A nil
-// enqueuer (never calling this method) leaves webhook aliases fail-closed:
-// aliasFallback treats them as misses (byte-identical to a disabled alias —
-// no oracle, chainlink #1081). The P2 delivery worker that drains the queue
-// is a parallel lane the relay never touches.
-//
-// Loop/hop guards and the smuggling guard run BEFORE the enqueue call (same
-// guards as the forward path), so a looping or smuggled message is rejected
-// at SMTP rather than enqueued. On enqueue failure (db error), the SMTP
-// transaction tempfails (451) — never 250-then-drop (failure honesty).
+// SetWebhookEnqueuer provides storage for webhook-targeted aliases. A nil
+// enqueuer leaves those aliases unavailable and indistinguishable from a miss.
+// The inbound path checks loops, hops and message framing before calling it.
+// SMTP accepts the message after the delivery row is saved. A save failure
+// returns 451 so the sender can retry.
 func (s *InboundServer) SetWebhookEnqueuer(enqueuer WebhookEnqueuer) {
 	s.webhookEnqueuer = enqueuer
 }
@@ -578,8 +561,8 @@ func (s *InboundServer) SetFBLAllowedCIDRs(cidrs []string) bool {
 	return true
 }
 
-// SetVERPSigner wires HMAC authentication for inbound VERP bounce addresses
-// (chainlink #1370 C2). When set, processBounce will only call onBounce for
+// SetVERPSigner wires HMAC authentication for inbound VERP bounce addresses.
+// When set, processBounce will only call onBounce for
 // addresses whose HMAC tag verifies. A nil signer restores legacy behaviour
 // (no HMAC check — any address matching a member hash is accepted).
 func (s *InboundServer) SetVERPSigner(vs *VERPSigner) {
@@ -676,6 +659,8 @@ type inboundSession struct {
 	server   *InboundServer
 	remoteIP string // captured at NewSession; "" if unavailable
 	from     string
+	// Count rejected lookups too; Reset must not replenish the session budget.
+	inboxLookupAttempts int
 	// rcpts holds per-recipient classification so Data() can route each
 	// recipient to the right handler.
 	rcpts []inboundRcpt
@@ -699,9 +684,8 @@ type inboundRcpt struct {
 	aliasDID string
 	// downstream identifies the exact domain-owned SMTP peer.
 	downstream DownstreamSMTPRoute
-	// webhookEndpointID is populated when class == rcptWebhookEnqueue
-	// (chainlink #1528 P3): the inbound_webhook_endpoints.id the alias
-	// resolved to. The Data handler enqueues the raw message to this
+	// For rcptWebhookEnqueue, webhookEndpointID is the endpoint ID from the
+	// resolved alias. The Data handler enqueues the raw message to this
 	// endpoint via the WebhookEnqueuer seam instead of forwarding.
 	webhookEndpointID int64
 }
@@ -715,9 +699,9 @@ const (
 	rcptPostmaster                      // operator mail, including DMARC/TLS reporting destinations
 	rcptFBL                             // fbl@atmos.email — ARF feedback-report inbox
 	rcptBlackhole                       // smoke-sink@atmos.email — accept + drop (post-deploy smoke probe)
-	rcptAliasForward                    // flag-gated alias fallback (chainlink #1100 part 2/5)
+	rcptAliasForward                    // flag-gated alias fallback
 	rcptDownstreamSMTP                  // exact-domain downstream SMTP delivery
-	rcptWebhookEnqueue                  // flag-gated webhook enqueue (chainlink #1528 P3): accept-then-queue instead of forwarding
+	rcptWebhookEnqueue                  // flag-gated webhook enqueue: accept-then-queue instead of forwarding
 )
 
 // blackholeLocalPart is the local-part at the relay domain that accepts
@@ -727,7 +711,6 @@ const (
 // reject it 550 "User unknown" and the message would bounce on every
 // deploy. Accept-and-drop keeps the probe path clean (no bounces, no
 // operator forwarding) while still exercising the full send pipeline.
-// See chainlink #859.
 const blackholeLocalPart = "smoke-sink"
 
 func (s *inboundSession) AuthMechanisms() []string { return nil }
@@ -800,7 +783,7 @@ func (s *inboundSession) classifyRcpt(to string) (inboundRcpt, error) {
 			return inboundRcpt{addr: to, class: rcptFBL}, nil
 		}
 		// Blackhole address for the post-deploy smoke probe — accept and
-		// drop so the probe doesn't bounce on every deploy (chainlink #859).
+		// drop so the probe doesn't bounce on every deploy.
 		if lowerLocal == blackholeLocalPart {
 			return inboundRcpt{addr: to, class: rcptBlackhole}, nil
 		}
@@ -814,56 +797,75 @@ func (s *inboundSession) classifyRcpt(to string) (inboundRcpt, error) {
 		return inboundRcpt{}, &smtp.SMTPError{Code: 550, EnhancedCode: smtp.EnhancedCode{5, 1, 1}, Message: "User unknown"}
 	}
 
-	// Preserve the fixed Inbox domain and existing downstream ownership. If an
-	// Inbox enrollment overlaps another registered owner, defer rather than choose.
-	fixedRoute, fixed := s.server.downstreamRoutes[lowerDomain]
-	checkInbox := s.server.inboxRecipientDomains[lowerDomain]
-	if fixed && !checkInbox {
+	// Existing Relay routes retain ownership even if Inbox enrolls the domain.
+	if fixedRoute, fixed := s.server.downstreamRoutes[lowerDomain]; fixed {
 		return inboundRcpt{addr: to, class: rcptDownstreamSMTP, downstream: fixedRoute}, nil
 	}
-	var dynamicRoute DownstreamSMTPRoute
-	var dynamic bool
-	if !fixed && s.server.downstreamRouteLookup != nil {
-		var err error
-		dynamicRoute, dynamic, err = s.server.downstreamRouteLookup(lowerDomain)
+	if s.server.downstreamRouteLookup != nil {
+		dynamicRoute, dynamic, err := s.server.downstreamRouteLookup(lowerDomain)
 		if err != nil {
 			return inboundRcpt{}, &smtp.SMTPError{Code: 451, Message: "recipient routing temporarily unavailable"}
 		}
+		if dynamic {
+			return inboundRcpt{addr: to, class: rcptDownstreamSMTP, downstream: dynamicRoute}, nil
+		}
 	}
+
+	checkInbox := s.server.inboxRecipientDomains["*"] || s.server.inboxRecipientDomains[lowerDomain]
+	ctx := context.Background()
 	if checkInbox {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+	}
+	var forwardTo string
+	var claimed bool
+	if s.server.domainLookup != nil && (checkInbox || s.server.forwarder != nil) {
+		var err error
+		forwardTo, claimed, err = s.server.domainLookup(ctx, lowerDomain)
+		if err != nil || ctx.Err() != nil {
+			return inboundRcpt{}, &smtp.SMTPError{Code: 451, Message: "recipient routing temporarily unavailable"}
+		}
+	}
+	if checkInbox && !claimed {
+		outcome := "error"
+		defer func() {
+			if s.server.metrics != nil {
+				s.server.metrics.RecordInboxRecipientLookup(outcome)
+			}
+		}()
+		if s.inboxLookupAttempts >= maxInboxLookupsPerSession {
+			outcome = "session_limit"
+			return inboundRcpt{}, &smtp.SMTPError{Code: 451, Message: "recipient lookup limit reached; please retry later"}
+		}
+		s.inboxLookupAttempts++
+		select {
+		case s.server.inboxRecipientSlots <- struct{}{}:
+			defer func() { <-s.server.inboxRecipientSlots }()
+		default:
+			outcome = "concurrency_limit"
+			return inboundRcpt{}, &smtp.SMTPError{Code: 451, Message: "recipient routing temporarily unavailable"}
+		}
 		state, err := s.server.inboxRecipientLookup(ctx, lowerLocal+"@"+lowerDomain)
-		cancel()
-		if err != nil {
+		if err != nil || ctx.Err() != nil {
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				outcome = "timeout"
+			}
 			return inboundRcpt{}, &smtp.SMTPError{Code: 451, Message: "recipient routing temporarily unavailable"}
 		}
 		switch state {
 		case InboxRecipientEligible, InboxRecipientIneligible:
-			if fixed || dynamic {
-				return inboundRcpt{}, &smtp.SMTPError{Code: 451, Message: "recipient routing temporarily unavailable"}
-			}
-			if s.server.domainLookup != nil {
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				_, claimed, err := s.server.domainLookup(ctx, lowerDomain)
-				cancel()
-				if err != nil || claimed {
-					return inboundRcpt{}, &smtp.SMTPError{Code: 451, Message: "recipient routing temporarily unavailable"}
-				}
-			}
 			if state == InboxRecipientIneligible {
+				outcome = "not_inbox"
 				return inboundRcpt{}, &smtp.SMTPError{Code: 550, Message: "unknown recipient"}
 			}
+			outcome = "routed"
 			return inboundRcpt{addr: to, class: rcptDownstreamSMTP, downstream: s.server.inboxRecipientRoute}, nil
 		case InboxRecipientUnenrolled:
+			outcome = "not_inbox"
 		default:
 			return inboundRcpt{}, &smtp.SMTPError{Code: 451, Message: "recipient routing temporarily unavailable"}
 		}
-	}
-	if fixed {
-		return inboundRcpt{addr: to, class: rcptDownstreamSMTP, downstream: fixedRoute}, nil
-	}
-	if dynamic {
-		return inboundRcpt{addr: to, class: rcptDownstreamSMTP, downstream: dynamicRoute}, nil
 	}
 
 	// Member-domain reply forwarding. Requires SetReplyForwarding to have
@@ -871,11 +873,7 @@ func (s *inboundSession) classifyRcpt(to string) (inboundRcpt, error) {
 	if s.server.domainLookup == nil || s.server.forwarder == nil {
 		return inboundRcpt{}, &smtp.SMTPError{Code: 550, EnhancedCode: smtp.EnhancedCode{5, 1, 1}, Message: "relay not accepting mail for this domain"}
 	}
-	forwardTo, ok, err := s.server.domainLookup(context.Background(), lowerDomain)
-	if err != nil {
-		return inboundRcpt{}, &smtp.SMTPError{Code: 451, Message: "recipient routing temporarily unavailable"}
-	}
-	if !ok {
+	if !claimed {
 		// Flag-gated alias fallback for domains with no member route.
 		// Same contract as the relay-domain fallback above: a miss yields
 		// the identical 550 "domain not served" a pre-alias build returns.
@@ -886,7 +884,7 @@ func (s *inboundSession) classifyRcpt(to string) (inboundRcpt, error) {
 	}
 	if forwardTo == "" {
 		// Domain IS registered but no forward_to reply mailbox configured.
-		// Try the alias resolver FIRST (chainlink #1546): a member's own
+		// Try the alias resolver FIRST: a member's own
 		// catch-all / webhook alias on their own domain (inbound-for-apps,
 		// #1528) is a legitimate route, and aliases can ONLY be created on
 		// domains the DID owns — i.e. member domains — so without this
@@ -918,21 +916,10 @@ func isOperatorMailboxLocalPart(local string) bool {
 	}
 }
 
-// aliasFallback consults the flag-gated alias resolver for a recipient
-// that matched no existing route (chainlink #1100 part 2/5). ok=false
-// means "behave exactly as if alias forwarding did not exist": gate off,
-// nothing wired, forwarder missing, or resolver miss — the caller then
-// returns the same SMTPError it always returned, so the flag-off path is
-// byte-identical and a miss is indistinguishable from an unknown
-// recipient (no existence oracle, chainlink #1081).
-//
-// Webhook targets (chainlink #1528 P3): when the resolver returns
-// targetType='webhook', the recipient is classified as rcptWebhookEnqueue
-// instead of rcptAliasForward. A nil webhookEnqueuer (SetWebhookEnqueuer
-// never called) treats the webhook alias as a miss — fail closed, no
-// oracle. The InboundApps gate for webhook aliases is checked inside the
-// resolver (newAliasResolver, same posture as catch-all resolution), so
-// by the time aliasFallback sees a webhook result the flag is already on.
+// aliasFallback runs when no earlier route matches. A disabled or unwired
+// alias path returns a miss, so the caller sends the usual SMTP response.
+// An unavailable lookup returns 451. A webhook match requires its own
+// enqueuer. The resolver has already checked the InboundApps flag.
 func (s *inboundSession) aliasFallback(lowerLocal, lowerDomain, to string) (inboundRcpt, bool, error) {
 	srv := s.server
 	// The forwarder requirement reuses the reply-forwarding pipeline
@@ -1025,7 +1012,7 @@ func (s *inboundSession) Data(r io.Reader) error {
 				disposition:    "forwarded",
 			}
 		case rcptAliasForward:
-			// Alias fallback (chainlink #1100 part 2/5): same pipeline as
+			// Alias fallback: same pipeline as
 			// rcptReply — the smuggling guard runs first and the Forwarder
 			// applies the HMAC loop marker + hop cap for the alias target.
 			// With a VERPSigner configured, the envelope sender is a signed
@@ -1045,7 +1032,7 @@ func (s *inboundSession) Data(r io.Reader) error {
 				disposition:    "forwarded",
 			}
 		case rcptWebhookEnqueue:
-			// Webhook-targeted alias (chainlink #1528 P3): accept-then-queue
+			// Webhook-targeted alias: accept-then-queue
 			// instead of forwarding. The SMTP transaction 250s once the
 			// delivery row is written (mirror where forwarding accepts).
 			// Payload = raw RFC 5322 as received (post loop-marker/hop
@@ -1091,7 +1078,7 @@ func (s *inboundSession) Data(r io.Reader) error {
 			entry = s.processFBL(rcpt.addr, data)
 		case rcptBlackhole:
 			// Post-deploy smoke probe: accept, audit-log, and drop. No
-			// forwarding, no further processing (chainlink #859).
+			// forwarding, no further processing.
 			s.recordInbound("blackhole")
 			log.Printf("inbound.blackhole: from=%s to=%s size_bytes=%d", loghash.Recipient(s.from), loghash.Member(rcpt.addr), len(data))
 			entry = inboundLogDraft{classification: "blackhole", disposition: "dropped"}
@@ -1239,7 +1226,7 @@ func (s *inboundSession) processBounce(rcpt string, data []byte) inboundLogDraft
 	var memberHash, recipientHash, issuedDay string
 
 	if s.server.verpSigner != nil {
-		// Authenticated VERP path (chainlink #1370 C2): the address must
+		// Authenticated VERP path: the address must
 		// carry a valid HMAC tag generated by our VERPSigner. Addresses in
 		// the old (unauthenticated) format are rejected here so forged
 		// bounces cannot attribute to any member.
@@ -1256,7 +1243,7 @@ func (s *inboundSession) processBounce(rcpt string, data []byte) inboundLogDraft
 				payloadSummary: "verp auth failed: " + err.Error(),
 			}
 		}
-		// Alias forward-bounce token (chainlink #1100 part 4/5): the
+		// Alias forward-bounce token: the
 		// marker field can never collide with a 16-hex member hash, so a
 		// verified token routes to the alias path BEFORE member lookup —
 		// alias bounces must never move member reputation.
@@ -1319,7 +1306,7 @@ func (s *inboundSession) processBounce(rcpt string, data []byte) inboundLogDraft
 	}
 
 	// Scrub any email-address-shaped tokens out of the details string at
-	// ingest (chainlink #1472). A DSN diagnostic or non-DSN "from" line
+	// ingest. A DSN diagnostic or non-DSN "from" line
 	// can echo a raw recipient address; without scrubbing it is stored
 	// verbatim in feedback_events.details via the bounce handler.
 	details = loghash.ScrubAddresses(details)
@@ -1376,7 +1363,7 @@ func (s *inboundSession) processBounce(rcpt string, data []byte) inboundLogDraft
 }
 
 // processAliasBounce handles a bounce DSN addressed to a VERIFIED alias
-// VERP token (chainlink #1100 part 4/5). The HMAC gate already ran in
+// VERP token. The HMAC gate already ran in
 // processBounce — idToken here is fields[1] of an address ParseAndVerify
 // accepted, so the alias id is authentic and unexpired. Two policies
 // apply on top:
@@ -1716,7 +1703,7 @@ func (s *inboundSession) forwardAliasTarget(rcpt inboundRcpt, target string, dat
 // supplied delivery step. forwardReply and forwardAliasMessage differ
 // only in how the envelope sender is derived.
 func (s *inboundSession) forwardVia(rcpt, forwardTo string, data []byte, do func(ctx context.Context) error) error {
-	// chainlink #804 roadmap item 1: from is an outside-world sender,
+	// The sender is external.
 	// rcpt + forwardTo are both member-class addresses (member's inbox
 	// + their configured forwarding destination). Redact accordingly.
 	fromRedacted := loghash.Recipient(s.from)
@@ -1751,7 +1738,7 @@ func (s *inboundSession) forwardVia(rcpt, forwardTo string, data []byte, do func
 }
 
 // enqueueWebhookDelivery accepts-then-queues an inbound message for
-// webhook delivery (chainlink #1528 P3). It runs the SAME guards the
+// webhook delivery. It runs the SAME guards the
 // forward path runs (smuggling guard, loop-marker detection, hop-count
 // cap) so a looping or smuggled message is rejected at SMTP rather than
 // enqueued. The payload is the raw RFC 5322 bytes as received by the

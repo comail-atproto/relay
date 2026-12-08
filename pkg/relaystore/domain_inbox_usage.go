@@ -22,7 +22,10 @@ func (s *Store) DomainUsedByInbox(ctx context.Context, did, domain string) (bool
 	if err != nil {
 		return false, fmt.Errorf("read Inbox domain usage: %w", err)
 	}
-	return enabled, nil
+	if !enabled {
+		err = s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM domain_mail_state WHERE domain=? AND member_did=? AND inbox_claim_id<>'')`, domain, did).Scan(&enabled)
+	}
+	return enabled, err
 }
 
 func checkMemberInboxUse(ctx context.Context, tx rowQuerier, did string) error {

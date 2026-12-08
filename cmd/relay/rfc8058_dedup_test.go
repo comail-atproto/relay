@@ -2,7 +2,7 @@
 
 package main
 
-// RFC 8058 header deduplication regression tests (chainlink #1675).
+// RFC 8058 header deduplication regression tests.
 //
 // Bulk/broadcast mail currently always prepends Comail's per-recipient
 // List-Unsubscribe + List-Unsubscribe-Post headers, even when the sender

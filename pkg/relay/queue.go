@@ -50,10 +50,8 @@ const (
 	defaultDeliveryTimeout = 2 * time.Minute
 )
 
-// Errors returned by UndoSend / CancelScheduled (chainlink #1366 undo
-// send + #1365 scheduled-send cancellation). Both operations remove a
-// queued entry only before it has been released to a delivery worker;
-// once processReady has popped it, cancellation is impossible.
+// UndoSend and CancelScheduled can remove a queued entry until a delivery
+// worker claims it.
 var (
 	// ErrAlreadySent is returned when the entry is no longer in the
 	// in-memory queue — it has either been released to a delivery worker
@@ -84,17 +82,19 @@ type QueueEntry struct {
 	// sender, and is persisted so delayed/retried delivery can re-authorize the
 	// same member-domain pair immediately before release.
 	SenderDomain string
+	// Inbox signing claims apply only to synchronous Inbox alias delivery.
+	InboxSigningClaim    string `json:",omitempty"`
+	InboxSigningSelector string `json:",omitempty"`
 
 	// ScheduledFor is the earliest wall-clock time at which the message
-	// may be released for delivery (chainlink #1365: scheduled send /
-	// send-later). Zero means "no scheduling constraint" — the message is
+	// may be released for scheduled delivery. Zero means the message is
 	// eligible immediately, preserving the pre-#1365 behavior of every
 	// legacy spool file (which omits the field entirely and decodes as
 	// zero). processReady will not hand a scheduled entry to a delivery
 	// worker until now >= ScheduledFor.
 	ScheduledFor time.Time
 
-	// HoldUntil is the undo-send window (chainlink #1366): when set, the
+	// HoldUntil is the undo-send window: when set, the
 	// entry sits unreleased until now >= HoldUntil so the member can
 	// cancel via UndoSend before it ever leaves the relay. Zero means
 	// "no undo hold" (immediate eligibility, subject to ScheduledFor).
@@ -278,7 +278,7 @@ type QueueConfig struct {
 	// durable circuit breaker. Nil disables the gate (tests/standalone users).
 	ProviderHoldGate ProviderHoldGate
 
-	// UndoSendWindow, when > 0, enables undo-send (chainlink #1366):
+	// UndoSendWindow, when > 0, enables undo-send:
 	// Enqueue stamps HoldUntil = now + UndoSendWindow on every entry,
 	// so the message sits unreleased for that long and the member can
 	// cancel it via UndoSend before it ever reaches a delivery worker.
@@ -440,7 +440,7 @@ func (q *Queue) Enqueue(entry *QueueEntry) error {
 		return fmt.Errorf("delivery queue full (%d messages)", q.maxSize)
 	}
 	entry.NextRetry = time.Now()
-	// Undo-send window (chainlink #1366): when configured, hold the
+	// Undo-send window: when configured, hold the
 	// entry briefly so the member can UndoSend before it's released to
 	// a delivery worker. Zero undoSendWindow leaves HoldUntil at its
 	// zero value (no hold) — preserves the pre-#1366 immediate-release
@@ -481,7 +481,7 @@ func (q *Queue) SetReleaseAuthorizer(authorizer ReleaseAuthorizer) {
 }
 
 // UndoSend cancels a queued message before it is released to a delivery
-// worker (chainlink #1366 undo-send). It removes the entry from the
+// worker. It removes the entry from the
 // in-memory queue AND deletes its spool file, so the message is never
 // delivered and is not recoverable on restart.
 //
@@ -680,7 +680,7 @@ func (q *Queue) HeldDepth(provider string) int {
 
 // Run processes the queue until the context is cancelled.
 //
-// Scheduling granularity (chainlink #1365): a ScheduledFor entry is
+// Scheduling granularity: a ScheduledFor entry is
 // released within one housekeeping tick of its time. queueHousekeepingInterval
 // (30s) is fine for minute-granularity send-later; we deliberately do NOT
 // add a busy-wait or a per-entry timer. processReady re-evaluates every
@@ -715,9 +715,8 @@ func (q *Queue) processReady(ctx context.Context) {
 	var ready []*QueueEntry
 	var remaining []*QueueEntry
 	for _, e := range q.entries {
-		// An entry is eligible for delivery only once ALL of its time
-		// gates have passed (chainlink #1365 scheduled-send + #1366
-		// undo-send):
+		// Delivery waits for both the scheduled send time and the end of
+		// the undo window.
 		//   - NextRetry:    the retry/defer backoff (pre-existing)
 		//   - ScheduledFor: send-later wall-clock (zero = no constraint)
 		//   - HoldUntil:    undo-send hold window (zero = no constraint)
@@ -808,7 +807,7 @@ func (q *Queue) deliver(ctx context.Context, entry *QueueEntry) {
 
 	if q.metrics != nil {
 		q.metrics.DeliveryAttempts.WithLabelValues(result.Status).Inc()
-		// TLS disposition of the attempt (chainlink #1659). "" means the
+		// TLS disposition of the attempt. "" means the
 		// attempt never reached the STARTTLS decision (dial/EHLO error)
 		// or a test seam bypassed the real deliver path — nothing to
 		// record for those.
@@ -818,7 +817,7 @@ func (q *Queue) deliver(ctx context.Context, entry *QueueEntry) {
 	}
 
 	// Scrub any email-address-shaped tokens out of the remote error
-	// string at ingest (chainlink #1472). A remote MX's 5xx rejection
+	// string at ingest. A remote MX's 5xx rejection
 	// text frequently echoes the full recipient address (e.g. "550
 	// 5.1.1 <alice@example.com> user unknown"); without scrubbing,
 	// that address is stored verbatim in delivery.result and
@@ -829,8 +828,8 @@ func (q *Queue) deliver(ctx context.Context, entry *QueueEntry) {
 	// raw identity does not land in storage.
 	result.Error = loghash.ScrubAddresses(result.Error)
 
-	// chainlink #804 roadmap item 1: redact recipient addresses in
-	// delivery logs. The local-part becomes an HMAC prefix while the
+	// Redact recipient addresses in delivery logs. The local-part becomes
+	// an HMAC prefix while the
 	// domain is preserved verbatim, so operators can still debug
 	// delivery to a specific receiver class without journald carrying
 	// plaintext PII of who the member sent to.
@@ -1142,7 +1141,7 @@ const (
 	// tlsOutcomeUnverified: STARTTLS completed — the channel IS
 	// encrypted — but the cert chain did not verify (self-signed,
 	// expired, or a distrusted root like the 2026-04-15 DigiCert G1
-	// distrust that broke *.protection.outlook.com, chainlink #1659).
+	// distrust that broke *.protection.outlook.com).
 	// Delivery proceeds: opportunistic TLS per RFC 7435 authenticates
 	// nothing, matching every production MTA's default posture.
 	tlsOutcomeUnverified = "unverified"
@@ -1194,7 +1193,7 @@ func verifyMXCert(cs tls.ConnectionState, mxHost string) error {
 // already pointed at the destination MX (production wires this to a
 // tcp dialer to "<mxHost>:25").
 //
-// TLS posture is opportunistic per RFC 7435 (chainlink #1659):
+// TLS posture is opportunistic per RFC 7435:
 // encryption always when offered, authentication never required.
 // Certificate verification runs for observability (log + metric) but
 // cannot fail the handshake — MX-to-MX SMTP has no meaningful cert

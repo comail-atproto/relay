@@ -123,8 +123,28 @@ func TestVerifyHappyPath_K256(t *testing.T) {
 	}
 }
 
-// TestVerifyRejectsAlgKeyMismatch is the alg-confusion regression (chainlink
-// #1355 review): the JWT header `alg` must be bound to the issuer key's curve.
+func TestVerifyForIssuerRejectsBeforeResolution(t *testing.T) {
+	priv, err := atcrypto.GeneratePrivateKeyK256()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const issuer = "did:web:member.example.test"
+	const aud = "did:web:relay.example.test"
+	const lxm = "email.atmos.pdsSendingAllowance"
+	token := mintToken(t, priv, "ES256K", defaultClaims(issuer, aud, lxm, "wrong-issuer"))
+	for _, permitted := range []string{"did:web:inbox.example.test", ""} {
+		t.Run(permitted, func(t *testing.T) {
+			// Rejected issuers must not need a resolver or replay store.
+			v := serviceauth.NewVerifier(aud, nil, nil)
+			if claims, err := v.VerifyForIssuer(t.Context(), token, lxm, permitted); err == nil || claims != nil {
+				t.Fatalf("issuer accepted: claims=%+v err=%v", claims, err)
+			}
+		})
+	}
+}
+
+// TestVerifyRejectsAlgKeyMismatch checks that the JWT header `alg`
+// matches the issuer key's curve.
 // A token signed with the issuer's real key but declaring the wrong alg must
 // be rejected with ErrBadAlg, even though the signature itself is valid.
 func TestVerifyRejectsAlgKeyMismatch(t *testing.T) {

@@ -62,8 +62,8 @@ func TestGetMemberMonthlyMessageCount_BoundsAreUTC(t *testing.T) {
 	}
 }
 
-// TestGetMemberMonthlyMessageCount_ExcludesWarmupAndTestSends pins the
-// chainlink #847 rule: comail-originated warmup emails (Message-ID
+// TestGetMemberMonthlyMessageCount_ExcludesWarmupAndTestSends checks
+// that Comail warmup emails (Message-ID
 // `<nanos.warmup@relay>`) and manual test sends (`<nanos.test-send@relay>`)
 // are NOT mail the member sent to their own audience — they're relay
 // reputation/diagnostic traffic on the member's behalf. They must not

@@ -40,13 +40,11 @@ type spoolEntry struct {
 	MemberDID    string `json:"member_did"`
 	SenderDomain string `json:"sender_domain,omitempty"`
 	Attempts     int    `json:"attempts,omitempty"`
-	// ScheduledFor / HoldUntil carry the scheduled-send (#1365) and
-	// undo-send (#1366) timestamps. Both are `,omitempty` so a spool
-	// file written by a pre-#1365 binary (which never set them) decodes
-	// as zero-time — the entry is immediately eligible for delivery,
-	// exactly as before. RFC3339 is used for human-readable spool
-	// inspection and because time.Time's default JSON already round-
-	// trips it; we explicitly parse with a fallback to be defensive.
+	// ScheduledFor and HoldUntil carry the scheduled-send and undo-send
+	// timestamps. Both use omitempty so older spool files without them
+	// decode as the zero time and remain immediately eligible for delivery.
+	// Timestamps are stored as RFC3339 strings for human-readable spool
+	// inspection and defensive parsing.
 	ScheduledFor string `json:"scheduled_for,omitempty"`
 	HoldUntil    string `json:"hold_until,omitempty"`
 	// HeldProvider is the closed provider identifier for a message deferred by
@@ -316,13 +314,11 @@ func queueEntryFromSpool(se spoolEntry) *QueueEntry {
 }
 
 // parseSpoolTime decodes an RFC3339 timestamp from the on-disk spool
-// record. Returns the zero time when the field is empty — which is
-// exactly the backward-compat shape for a spool file written by a
-// pre-#1365 binary (the field is omitted, so it decodes as ""), so an
-// old-format entry loads as zero-time and is immediately eligible for
-// delivery. A corrupt timestamp is logged and treated as zero rather
-// than failing the whole LoadAll (a single bad timestamp must not
-// orphan otherwise-recoverable messages).
+// record. Returns the zero time when the field is empty so older spool
+// files without the field load as zero-time and are immediately eligible
+// for delivery. A corrupt timestamp is logged and treated as zero rather
+// than failing LoadAll, so a bad timestamp does not orphan
+// otherwise-recoverable messages.
 func parseSpoolTime(s string) time.Time {
 	if s == "" {
 		return time.Time{}

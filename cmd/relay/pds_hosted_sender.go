@@ -15,6 +15,9 @@ import (
 // Resolve the signing keys from the configured domain owner. The authenticated
 // Inbox allocation and claimed PDS record independently identify the mailbox.
 func (h *submissionHandler) lookupPDSActor(ctx context.Context, actor string, mailboxes []string) (*relay.MemberWithDomains, bool, error) {
+	if h.inboxDomainSigning != nil && len(mailboxes) != 1 {
+		return nil, false, errInvalidPDSSender
+	}
 	if h.cfg == nil || h.cfg.PDSHostedDomainOwner == "" || len(mailboxes) == 0 {
 		member, err := h.Lookup(ctx, actor)
 		return member, false, err
@@ -120,9 +123,13 @@ func (h *submissionHandler) releaseAuthorizer(memberSafetyPolicyCheck func(conte
 			if entry.IsInboxAlias() {
 				// An alias is signed with the member's own domain keys, so the
 				// comail.at signing domain's state does not apply to it.
-				err = h.authorizeInboxActor(ctx, entry.MemberDID)
-				if err == nil {
-					err = memberSafetyPolicyCheck(ctx, entry.MemberDID, senderDomain)
+				if h.inboxDomainSigning != nil {
+					err = h.authorizeInboxDomainRelease(ctx, entry)
+				} else {
+					err = h.authorizeInboxActor(ctx, entry.MemberDID)
+					if err == nil {
+						err = memberSafetyPolicyCheck(ctx, entry.MemberDID, senderDomain)
+					}
 				}
 			} else {
 				err = h.authorizeInboxSender(ctx, entry.MemberDID)
@@ -137,6 +144,6 @@ func (h *submissionHandler) releaseAuthorizer(memberSafetyPolicyCheck func(conte
 		if errors.As(err, &policyErr) {
 			return &relay.ReleaseAuthorizationError{Temporary: policyErr.temporary, Reason: policyErr.reason, Err: err}
 		}
-		return &relay.ReleaseAuthorizationError{Temporary: true, Reason: "authorization_unavailable", Err: err}
+		return &relay.ReleaseAuthorizationError{Temporary: !pdsPermanentError(err), Reason: "authorization_unavailable", Err: err}
 	}
 }

@@ -82,16 +82,16 @@ func NewEmitter(broker string, mechanisms ...sasl.Mechanism) *Emitter {
 }
 
 // handleCompletion is the Kafka async write completion callback. It is the
-// authoritative source for "did this batch reach the broker" — sync write
-// errors from WriteMessages are a separate, rare path (buffer-full /
+// authoritative source for whether a batch reached the broker; sync write
+// errors from WriteMessages are a separate, rare path (buffer-full or
 // client-shutdown) handled inside Emit.
 //
 // Per-event-type attribution relies on the "event_type" header that Emit
 // attaches to every produced message.
 //
 // On batch failure with a spool wired, every message in the batch is
-// re-spooled so a downstream replayer can retry. Without the spool, the
-// failure is logged + counted only — legacy behavior.
+// spooled so ReplaySpool can retry. Without a spool, the failure is
+// logged and counted only.
 func (e *Emitter) handleCompletion(messages []kafka.Message, err error) {
 	if err != nil {
 		log.Printf("osprey.kafka_batch_error: messages=%d error=%v", len(messages), err)
@@ -136,11 +136,12 @@ func (e *Emitter) SetMetrics(m EmitterMetrics) {
 	e.metrics = m
 }
 
-// SetSpool wires an on-disk dead-letter queue. When set, events that
-// fail to write or that the broker rejects asynchronously are landed
-// to the spool instead of being silently dropped. Call ReplaySpool
-// periodically (cmd/relay drives this from a GoSafe goroutine) to
-// drain the queue back to the broker after recovery.
+// SetSpool wires an on-disk dead-letter queue. Call after SetMetrics so
+// spool drops are reported to EmitterMetrics. When set, events that fail
+// to write or that the broker rejects asynchronously are written to the
+// spool instead of being dropped. Call ReplaySpool periodically (cmd/relay
+// drives this from a GoSafe goroutine) to drain the queue back to the
+// broker after recovery.
 func (e *Emitter) SetSpool(s *EventSpool) {
 	e.spool = s
 	if s != nil && e.metrics != nil {
@@ -176,15 +177,15 @@ func (e *Emitter) spoolEvent(eventType, key string, payload []byte) {
 }
 
 // ReplaySpool drains spooled events back to the broker. Call from a
-// periodic loop in cmd/relay. Returns (replayed, failed) counts so
-// the caller can log a single summary line per pass. Errors from the
-// underlying directory listing surface as the third return.
+// periodic loop in cmd/relay. Returns (replayed, failed) counts so the
+// caller can log a single summary line per pass, plus any error from the
+// underlying directory listing.
 //
-// Per-event replay uses the same writer.WriteMessages path as live
-// Emit; failures land back on the spool (the entry was never deleted)
-// for the next pass. So a sustained Kafka outage manifests as a
-// growing spool depth (visible via the gauge) without permanent
-// loss until the cap is hit.
+// Per-event replay uses the same writer.WriteMessages path as live Emit.
+// Sync write failures return an error to Walk (leaving the entry on disk),
+// and async batch failures are re-spooled by handleCompletion. A sustained
+// Kafka outage therefore manifests as a growing spool depth (visible via
+// the gauge) without permanent loss until the cap is hit.
 func (e *Emitter) ReplaySpool(ctx context.Context) (int, int, error) {
 	if e.spool == nil || !e.enabled {
 		return 0, 0, nil
@@ -252,10 +253,8 @@ func (e *Emitter) Emit(ctx context.Context, data EventData) {
 		if e.metrics != nil {
 			e.metrics.IncFailed(data.EventType)
 		}
-		// Sync-error spool: same failure mode as the async batch
-		// case in handleCompletion. Without this branch the buffer-
-		// full / shutdown class of failures is silently lost even
-		// when the spool is wired.
+		// Spool sync WriteMessages failures (buffer-full or shutdown) just as
+		// handleCompletion spools async batch failures.
 		e.spoolEvent(data.EventType, data.SenderDID, payload)
 	}
 	// Happy-path IncEmitted is intentionally NOT here — it fires in

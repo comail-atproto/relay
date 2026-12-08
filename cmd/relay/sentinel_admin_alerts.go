@@ -2,13 +2,9 @@
 
 package main
 
-// GET /admin/sentinel/alerts lists recent alerts with optional filters.
-// The listing is read-only; CSRF-protected mutations live in
-// sentinel_admin_mutations.go.
-//
-// Content negotiation: scripts and dashboards consume the JSON contract. To avoid breaking
-// them, JSON remains the default. HTML is returned when the caller
-// opts in via Accept: text/html or ?format=html.
+// GET /admin/sentinel/alerts returns recent alerts as JSON. It applies
+// optional filters. HTML requests return 404. Mutations use the
+// separate CSRF-protected routes in sentinel_admin_mutations.go.
 
 import (
 	"log"
@@ -131,7 +127,7 @@ type sentinelAlertsResponse struct {
 	Total int `json:"total"`
 	// NextCursor is the opaque keyset cursor for the next (older) page, or ""
 	// on the last page. Additive (omitempty) — existing consumers that
-	// read {total, alerts} are unaffected (chainlink #1316).
+	// read {total, alerts} are unaffected.
 	NextCursor string               `json:"next_cursor,omitempty"`
 	Alerts     []sentinelAlertEntry `json:"alerts"`
 }
@@ -149,11 +145,9 @@ type sentinelAlertEntry struct {
 	CreatedAt      time.Time `json:"createdAt"`
 	ResolvedAt     time.Time `json:"resolvedAt,omitempty"`
 
-	// Operators read the delivery fields to spot
-	// alerts that fired but never reached Matrix — e.g. a misconfigured
-	// webhook URL or an outage that exceeded MaxAttempts. Always
-	// populated; never omitted so dashboards / scripts can rely on
-	// stable shape.
+	// Delivery status and attempt count are always present. The response
+	// includes lastDeliveryError when available. These fields help
+	// operators diagnose a failed webhook or exhausted retries.
 	DeliveryStatus    string `json:"deliveryStatus"`
 	DeliveryAttempts  int64  `json:"deliveryAttempts"`
 	LastDeliveryError string `json:"lastDeliveryError,omitempty"`

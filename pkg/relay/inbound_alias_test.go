@@ -3,10 +3,10 @@
 package relay
 
 // Tests for the flag-gated alias-forwarding fallback in the inbound
-// path (chainlink #1100 part 2/5, gitea #1426). The alias resolver is
+// path (gitea #1426). The alias resolver is
 // consulted ONLY when (a) the recipient matched no existing route and
 // (b) the gate closure reports the alias_forwarding flag is on. The
-// security guardrails under test (chainlink #1081):
+// security guardrails under test:
 //
 //   - gate off  => byte-identical SMTP behaviour vs. a server that has
 //     never heard of aliases, including for addresses that WOULD match
@@ -52,9 +52,8 @@ type aliasFixture struct {
 	target string
 	id     int64
 	did    string
-	// targetType is "email" (default — forward to target) or "webhook"
-	// (chainlink #1528 P3 — enqueue to webhookEndpointID instead of
-	// forwarding). When "", the resolver defaults to "email".
+	// The "email" target type forwards to the address. The "webhook" target
+	// type queues delivery to webhookEndpointID. Empty defaults to "email".
 	targetType string
 	// webhookEndpointID is the inbound_webhook_endpoints.id when
 	// targetType is "webhook". 0 when targetType is "email".
@@ -585,8 +584,8 @@ func TestInboundAlias_CatchAllForwardingE2E(t *testing.T) {
 	}
 }
 
-// TestInboundAlias_CatchAllOnRelayDomainDoesNotShadowSystemRoutes pins the
-// ordering invariant (chainlink #1527 #3): a catch-all registered on the
+// TestInboundAlias_CatchAllOnRelayDomainDoesNotShadowSystemRoutes checks
+// that a catch-all registered on the
 // relay's OWN domain must never intercept system inbound routes — VERP
 // bounces, fbl@, postmaster@, abuse@, smoke-sink@. These classify BEFORE
 // the alias fallback in classifyRcpt, so the resolver is never consulted.

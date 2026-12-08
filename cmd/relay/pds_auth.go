@@ -16,6 +16,7 @@ import (
 
 const pdsSubmissionMethod = "email.atmos.submitPdsMessage"
 const pdsCapabilitiesMethod = "email.atmos.pdsSubmissionCapabilities"
+const pdsAllowanceMethod = "email.atmos.pdsSendingAllowance"
 
 func (h *submissionHandler) authenticatePDSRequest(r *http.Request) error {
 	return h.authenticatePDSRequestFor(r, pdsSubmissionMethod)
@@ -29,8 +30,8 @@ func (h *submissionHandler) authenticatePDSRequestFor(r *http.Request, method st
 	if !strings.HasPrefix(authorization, "Bearer ") {
 		return errors.New("authentication failed")
 	}
-	claims, err := h.serviceAuth.Verify(r.Context(), strings.TrimPrefix(authorization, "Bearer "), method)
-	if err != nil || claims.Issuer != h.pdsInboxIssuer {
+	_, err := h.serviceAuth.VerifyForIssuer(r.Context(), strings.TrimPrefix(authorization, "Bearer "), method, h.pdsInboxIssuer)
+	if err != nil {
 		return errors.New("authentication failed")
 	}
 	return nil

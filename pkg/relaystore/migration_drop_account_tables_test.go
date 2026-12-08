@@ -62,7 +62,10 @@ func TestDropRelayAccountTables(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Compare only the account-table drop; Inbox lookup columns are additive.
+		// Compare only the account-table drop; Inbox columns are additive.
+		if err := (&Store{db: old}).migrateInboxDomainClaims(); err != nil {
+			t.Fatal(err)
+		}
 		if err := (&Store{db: old}).migrateHostedMessageColumns(); err != nil {
 			t.Fatal(err)
 		}

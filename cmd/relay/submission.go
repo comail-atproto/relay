@@ -59,7 +59,9 @@ type submissionHandler struct {
 	pdsInboxIssuer string
 	pdsHost        pdsAttemptHost
 	// Inbox alias-sender authority. Nil refuses every non-mailbox Inbox sender.
-	inboxAliasSenders *appcontrol.Client
+	inboxAliasSenders         *appcontrol.Client
+	inboxDomainSigning        *appcontrol.Client
+	inboxDomainProvisionToken string
 	// HTTP credential failures have a separate budget from SMTP. Throttle by
 	// RemoteAddr before expensive verification; client-supplied forwarding headers
 	// do not identify the source. A nil throttle allows requests.
@@ -377,6 +379,29 @@ func (h *submissionHandler) effectiveAccountLimits(m *relay.AuthMember) (hourly,
 	return ent.AccountHourly, ent.AccountDaily
 }
 
+// sendingLimits is shared by the quota debit and the private allowance read.
+func (h *submissionHandler) sendingLimits(member *relay.AuthMember, accounting *pdsAccounting, policy *relay.LabelPolicy, now time.Time) (hourly, daily int, accountTier string, domHourly, domDaily int, domainTier string) {
+	acctHourly, acctDaily := h.effectiveAccountLimits(member)
+	if accounting != nil && accounting.hosted {
+		acctHourly, acctDaily = h.rateLimiter.CapacityLimits()
+	}
+	accountWarming := h.warmingCfg
+	accountOverride := member.WarmingOverride
+	if accounting != nil && accounting.sharedSigner {
+		accountWarming = relay.DefaultInboxWarmingConfig()
+	}
+	if accounting != nil && accounting.hosted && accounting.paidInboxPlan {
+		accountOverride = relay.TierWarmed
+	}
+	hourly, daily, accountTier = relay.WarmingLimitsAndTierForPolicy(accountWarming, accountOverride, member.CreatedAt, now, acctHourly, acctDaily, policy)
+
+	domClock := domWarmClock(member)
+	domOverride := relay.EffectiveDomainOverride(member.DomainWarmingOverride, member.WarmingOverride)
+	domainCeilingHourly, domainCeilingDaily := relay.EffectiveDomainLimits(acctHourly, acctDaily, member.DomainHourlyLimitOverride, member.DomainDailyLimitOverride)
+	domHourly, domDaily, domainTier = relay.WarmingLimitsAndTierForPolicy(h.warmingCfg, domOverride, domClock, now, domainCeilingHourly, domainCeilingDaily, policy)
+	return
+}
+
 // domainPausedErr rejects a known pause with 550. The early callback check
 // allows sends when unwired or when its lookup fails; final acceptance also
 // checks the stored domain policy.
@@ -669,6 +694,9 @@ func (h *submissionHandler) acceptWithOutcomes(ctx context.Context, member *rela
 }
 
 type pdsAccounting struct {
+	inboxDomainClaim string
+	inboxSender      string
+
 	sharedSigner     bool
 	hosted           bool
 	paidInboxPlan    bool
@@ -736,6 +764,9 @@ func (h *submissionHandler) acceptPDSWithAccounting(ctx context.Context, member 
 }
 
 func (h *submissionHandler) deliveryAccountClass(ctx context.Context, member *relay.AuthMember, accounting *pdsAccounting) (string, error) {
+	if accounting != nil && accounting.inboxDomainClaim != "" {
+		return relaystore.AccountClassStandard, h.checkInboxDomainSender(ctx, member.DID, accounting.inboxSender, accounting.inboxDomainClaim, member.DKIMKeys.Selector)
+	}
 	if accounting != nil && accounting.sharedSigner {
 		return relaystore.AccountClassStandard, h.authorizeInboxSender(ctx, member.DID)
 	}
@@ -978,25 +1009,10 @@ func (h *submissionHandler) acceptWithDelivery(ctx context.Context, member *rela
 
 	// Use the clock at the quota gate, after external policy checks.
 	now := time.Now().UTC()
-	acctHourly, acctDaily := h.effectiveAccountLimits(member)
-	if accounting != nil && accounting.hosted {
-		acctHourly, acctDaily = h.rateLimiter.CapacityLimits()
-	}
-	accountWarming := h.warmingCfg
-	accountOverride := member.WarmingOverride
-	if accounting != nil && accounting.sharedSigner {
-		accountWarming = relay.DefaultInboxWarmingConfig()
-	}
-	if accounting != nil && accounting.hosted && accounting.paidInboxPlan {
-		accountOverride = relay.TierWarmed
-	}
-	hourly, daily, accountTier := relay.WarmingLimitsAndTierForPolicy(accountWarming, accountOverride, member.CreatedAt, now, acctHourly, acctDaily, batchPolicy)
+	hourly, daily, accountTier, domHourly, domDaily, domainTier := h.sendingLimits(member, accounting, batchPolicy, now)
 
-	// Domain and account limits use the same transaction for both send paths.
-	domClock := domWarmClock(member)
-	domOverride := relay.EffectiveDomainOverride(member.DomainWarmingOverride, member.WarmingOverride)
-	domainCeilingHourly, domainCeilingDaily := relay.EffectiveDomainLimits(acctHourly, acctDaily, member.DomainHourlyLimitOverride, member.DomainDailyLimitOverride)
-	domHourly, domDaily, domainTier := relay.WarmingLimitsAndTierForPolicy(h.warmingCfg, domOverride, domClock, now, domainCeilingHourly, domainCeilingDaily, batchPolicy)
+	// Reserve sending capacity at submission. A retried PDS submission charges
+	// only recipients that still have uncharged records.
 	var toCharge []string
 	var chargeErr error
 	if accounting == nil {
@@ -1043,6 +1059,8 @@ func (h *submissionHandler) acceptWithDelivery(ctx context.Context, member *rela
 		entry.State = "charged"
 		accounting.entries[recipient] = entry
 	}
+	// Refund an ordinary recipient that could not be prepared for the queue.
+	// PDS submissions retain the charge on their durable recipient record.
 	refundPreparationFailure := func() {
 		if accounting != nil {
 			return

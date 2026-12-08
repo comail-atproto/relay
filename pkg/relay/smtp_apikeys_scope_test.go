@@ -2,8 +2,8 @@
 
 package relay
 
-// SMTP-side scope enforcement for the decoupled api_keys model (chainlink
-// #350). The HTTP /v1/send path is covered in cmd/relay; these pin the SMTP
+// These tests cover SMTP key scope for the api_keys model. The HTTP
+// /v1/send tests in cmd/relay cover the same contract. These pin the SMTP
 // AUTH + MAIL FROM behavior:
 //   - a domain-scoped key pins the session to its one domain and rejects a
 //     MAIL FROM on a sibling domain the account also owns (privilege

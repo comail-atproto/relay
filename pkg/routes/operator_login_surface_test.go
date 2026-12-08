@@ -4,8 +4,6 @@ package routes
 
 import "testing"
 
-// TestOperatorLoginIsTailnetOnly is a regression guard for chainlink #1227.
-//
 // The operator atproto-OAuth sign-in entry (/operator/login) must live on the
 // private network admin mux (MuxRelayAdmin), NEVER on a public mux. A publicly-served
 // /operator/login on comail.at is exactly the bug that forced the revert of

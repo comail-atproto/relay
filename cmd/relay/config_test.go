@@ -70,10 +70,6 @@ func writeRawConfig(t *testing.T, body string) string {
 	return p
 }
 
-// loadConfig fatals when LABELER_URL is missing, so every test that
-// drives a full load must set it. Tests that only care about the
-// pre-defaults validation block (e.g. "rejects unknown environment")
-// don't need it because the validation runs before the labeler check.
 func setLabelerEnv(t *testing.T) {
 	t.Helper()
 	t.Setenv("LABELER_URL", "https://labeler.example.test")
@@ -236,6 +232,29 @@ func TestLoadConfig_AcceptsStagingEnvironment(t *testing.T) {
 	}
 	if cfg.StagingMarkerPath != defaultStagingMarkerPath {
 		t.Errorf("StagingMarkerPath default not applied: got %q", cfg.StagingMarkerPath)
+	}
+}
+
+func TestLoadConfig_MissingLabelerRequiresTrustedStaging(t *testing.T) {
+	t.Setenv("LABELER_URL", "")
+	path := writeTempConfig(t, `{"environment":"staging","publicHTTPAddr":"127.0.0.1:8090"}`)
+	checks := fakeStagingChecks(defaultStagingHostname, true)
+	withStagingProbe(t, true, true)
+	cfg, err := loadConfigWithChecks(path, checks)
+	if err != nil {
+		t.Fatalf("load staging configuration without Labeler: %v", err)
+	}
+	if cfg.LabelerURL != "" {
+		t.Fatal("staging configured a Labeler URL even though none was supplied")
+	}
+
+	for _, body := range []string{
+		`{"environment":"production","publicHTTPAddr":"127.0.0.1:8090"}`,
+		`{"publicHTTPAddr":"127.0.0.1:8090"}`,
+	} {
+		if _, err := loadConfigWithChecks(writeTempConfig(t, body), checks); err == nil || !strings.Contains(err.Error(), "labelerURL is required") {
+			t.Fatalf("load production without Labeler: got %v, want labeler requirement", err)
+		}
 	}
 }
 

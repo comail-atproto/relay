@@ -48,7 +48,7 @@ const (
 	// record absent, _atproto absent, or a DNS lookup error). → fast backoff.
 	OutcomeTransient
 	// OutcomeActionRequired: cannot succeed without the user changing DNS
-	// (_atproto names a different DID — the #865 collision — or SPF has +all).
+	// (_atproto names a different DID or SPF has +all).
 	// → slow cadence, surfaced loudly.
 	OutcomeActionRequired
 )
@@ -351,7 +351,7 @@ func (m *Manager) evaluate(ctx context.Context, att *store.Attestation) (Outcome
 	}
 
 	if !domainOK {
-		// Distinguish #865 collision (action_required) from an absent record
+		// Distinguish a conflicting record (action_required) from an absent record
 		// that may still be propagating (transient).
 		if other, conflict := m.domain.AtprotoConflict(ctx, att.DID, att.Domain); conflict {
 			reason := "domain control: _atproto." + att.Domain + " names a different DID (" +

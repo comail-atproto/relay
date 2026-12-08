@@ -69,6 +69,9 @@ type labelCacheEntry struct {
 	fetchedAt time.Time
 }
 
+// ErrLabelerUnavailable means this Relay has no configured labeler.
+var ErrLabelerUnavailable = errors.New("labeler is unavailable")
+
 // NewLabelChecker creates a label checker that queries the given labeler URL.
 func NewLabelChecker(labelerURL string, client *http.Client) *LabelChecker {
 	return &LabelChecker{
@@ -106,26 +109,14 @@ func (lc *LabelChecker) recordAdminCall(operation, status string) {
 	}
 }
 
-// ProbeAdminReachable issues an unauthenticated GET against the
-// labeler's /admin/revoke endpoint at the configured admin URL and
-// checks the response status. The labeler returns 405 (method not
-// allowed — /admin/revoke only accepts POST) when it's the one
-// answering; a public Caddy proxy with the /admin/* 404 backstop
-// returns 404. The difference is the signal.
+// ProbeAdminReachable sends an unauthenticated GET to the configured admin
+// /admin/revoke route. The labeler returns 405 for GET. A 404 indicates the
+// URL may point to the public proxy, which blocks the admin path.
 //
-// Returns nil when the labeler is answering (any non-404 status,
-// including 401/405). Returns an error specifically when the admin
-// URL appears to be fronted by a proxy that 404s /admin/* — the
-// exact failure mode that caused chainlink #432.
-//
-// Transport errors and 5xx are treated as warnings (logged by the
-// caller) and return nil — those mean "labeler unreachable right
-// now" which is different from "labeler admin URL is misconfigured."
-//
-// Only meaningful when an admin token is configured; if no admin
-// RPCs would ever be issued, the probe is a no-op (returns nil).
+// Other statuses and transport failures do not establish bad routing.
+// Without an admin token the probe does nothing.
 func (lc *LabelChecker) ProbeAdminReachable(ctx context.Context) error {
-	if lc.adminToken == "" {
+	if lc.labelerURL == "" || lc.adminToken == "" {
 		return nil
 	}
 	u := lc.adminBase() + "/admin/revoke"
@@ -167,7 +158,7 @@ func (lc *LabelChecker) SetAdminToken(token string) {
 // ForceReverify asks the labeler to immediately re-evaluate every
 // attestation owned by the given DID — same code path the periodic
 // reverify scheduler runs, just scoped to one DID and triggered on
-// demand. Used by the relay's Force re-label button (chainlink #368)
+// demand. Used by the relay's Force re-label button
 // when a member fixes a DNS record and wants their labels to land
 // without waiting the rest of the reverify interval.
 //
@@ -176,6 +167,9 @@ func (lc *LabelChecker) SetAdminToken(token string) {
 // advisory). Returns an error on transport failure, 4xx/5xx response,
 // or when no admin token is configured.
 func (lc *LabelChecker) ForceReverify(ctx context.Context, did string) error {
+	if lc.labelerURL == "" {
+		return ErrLabelerUnavailable
+	}
 	if lc.adminToken == "" {
 		lc.recordAdminCall("reverify", "error")
 		return fmt.Errorf("force reverify: no admin token configured")
@@ -211,7 +205,6 @@ func (lc *LabelChecker) ForceReverify(ctx context.Context, did string) error {
 // label for the DID and to drop all attestation rows it has for that
 // DID — used by the admin "delete member" path so a deleted account's
 // labels don't keep getting re-issued by the reverify scheduler
-// (chainlink #397).
 //
 // reason is logged on the labeler side; pass a short tag like
 // "admin_delete" or "ui_delete" so audit logs can trace why the
@@ -223,6 +216,9 @@ func (lc *LabelChecker) ForceReverify(ctx context.Context, did string) error {
 // failure — log it and surface for manual retry, but the local
 // authoritative state (member is gone) has priority.
 func (lc *LabelChecker) RevokeMember(ctx context.Context, did, reason string) error {
+	if lc.labelerURL == "" {
+		return ErrLabelerUnavailable
+	}
 	if lc.adminToken == "" {
 		lc.recordAdminCall("revoke", "error")
 		return fmt.Errorf("revoke member: no admin token configured")
@@ -257,7 +253,7 @@ func (lc *LabelChecker) RevokeMember(ctx context.Context, did, reason string) er
 // UnrevokeMember asks the labeler to clear the revoked-DID tombstone
 // for the DID so the next attestation upsert succeeds -- used by the
 // relay's authenticated re-enrollment path when a previously-revoked
-// member re-enrolls (chainlink #1005).
+// member re-enrolls.
 //
 // reason is logged on the labeler side; pass a short tag like
 // "reenroll" so audit logs can trace why the unrevoke fired.
@@ -267,6 +263,9 @@ func (lc *LabelChecker) RevokeMember(ctx context.Context, did, reason string) er
 // is idempotent -- clearing a non-revoked DID is a no-op 2xx -- so the
 // worker can retry safely.
 func (lc *LabelChecker) UnrevokeMember(ctx context.Context, did, reason string) error {
+	if lc.labelerURL == "" {
+		return ErrLabelerUnavailable
+	}
 	if lc.adminToken == "" {
 		lc.recordAdminCall("unrevoke", "error")
 		return fmt.Errorf("unrevoke member: no admin token configured")
@@ -344,6 +343,9 @@ func (lc *LabelChecker) CheckLabels(ctx context.Context, did string, sendCount i
 // Reachable returns true if the labeler responded to the last check for any DID.
 // Used for the Prometheus reachability metric.
 func (lc *LabelChecker) Reachable() bool {
+	if lc.labelerURL == "" {
+		return false
+	}
 	lc.mu.RLock()
 	defer lc.mu.RUnlock()
 	// If we have any recent cache entry, the labeler was reachable
@@ -388,10 +390,14 @@ const queryLabelsPageLimit = 250
 // QueryLabels returns the effective active label values for a DID. It follows
 // the labeler's historical-record pagination and applies latest-record-wins
 // semantics before returning values.
-// Returns nil with no error if the labeler is unreachable or returns no labels.
+// A configured labeler that is unreachable or returns no labels yields nil.
+// A disabled labeler returns an error.
 func (lc *LabelChecker) QueryLabels(ctx context.Context, did string) ([]string, error) {
 	labels, err := lc.queryAllLabels(ctx, did)
 	if err != nil {
+		if errors.Is(err, ErrLabelerUnavailable) {
+			return nil, err
+		}
 		return nil, nil // best-effort callers preserve their existing fallback
 	}
 	return activeLabelValues(effectiveLabelStates(labels)), nil
@@ -402,7 +408,7 @@ func (lc *LabelChecker) QueryLabels(ctx context.Context, did string) ([]string, 
 //
 // This is the strict sibling of QueryLabels for callers that must
 // distinguish "the DID has no labels" from "the labeler could not be
-// asked". The attestation-drift reconciler (chainlink #431) depends on
+// asked". The attestation-drift reconciler depends on
 // that distinction: an unreachable labeler returning (nil, nil) would
 // read as "attestation missing" and fire a false drift alert for every
 // active member. It also applies the same effective-state reduce as
@@ -439,6 +445,9 @@ func (lc *LabelChecker) QueryLabelsWithStatus(ctx context.Context, did string) (
 // The request context bounds the total work. Cursor cycle detection prevents a
 // malformed server response from turning one account request into a loop.
 func (lc *LabelChecker) queryAllLabels(ctx context.Context, did string) ([]queryLabel, error) {
+	if lc.labelerURL == "" {
+		return nil, ErrLabelerUnavailable
+	}
 	var all []queryLabel
 	cursor := ""
 	seenCursors := make(map[string]struct{})
@@ -518,7 +527,7 @@ func activeLabelValues(labels []LabelWithStatus) []string {
 }
 
 // DomainVerificationState is the per-domain reconciliation lifecycle the
-// labeler exposes via email.atmos.getVerificationStatus (chainlink #900). The
+// labeler exposes via email.atmos.getVerificationStatus. The
 // relay's account page reads it to explain why a domain isn't verified yet.
 type DomainVerificationState struct {
 	Domain       string
@@ -546,9 +555,12 @@ type verificationStatusResponse struct {
 // for a DID from the labeler and returns it keyed by domain. Best-effort,
 // mirroring QueryLabels: a labeler that is unreachable, returns non-200, or
 // sends an undecodable body yields (nil, nil) so the account page degrades to
-// the live-DNS verdict rather than 500ing. A genuine programming error
-// (malformed request URL) is the only returned error.
+// the live-DNS verdict rather than 500ing. Disabled labelers and invalid
+// request URLs return an error.
 func (lc *LabelChecker) QueryVerificationState(ctx context.Context, did string) (map[string]DomainVerificationState, error) {
+	if lc.labelerURL == "" {
+		return nil, ErrLabelerUnavailable
+	}
 	u := lc.labelerURL + "/xrpc/email.atmos.getVerificationStatus?" + url.Values{
 		"did": {did},
 	}.Encode()
