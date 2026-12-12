@@ -10,14 +10,14 @@ approved public commits and release tags.
 
 ## Build and test
 
-Use Go 1.26.11. Go checks the dependencies pinned in `go.mod` against `go.sum`.
+Use Go 1.26.12. Go checks the dependencies pinned in `go.mod` against `go.sum`.
 
 ```sh
-export GOTOOLCHAIN=go1.26.11
+export GOTOOLCHAIN=go1.26.12
 go mod download
 go mod verify
-GOTOOLCHAIN=go1.26.11 GOPROXY=off go build -mod=readonly ./cmd/relay
-GOTOOLCHAIN=go1.26.11 GOPROXY=off go test -mod=readonly ./...
+GOTOOLCHAIN=go1.26.12 GOPROXY=off go build -mod=readonly ./cmd/relay
+GOTOOLCHAIN=go1.26.12 GOPROXY=off go test -mod=readonly ./...
 ```
 
 The complete checks also use staticcheck 2026.1 and the checksum-verified
@@ -26,7 +26,7 @@ To build all six services with the snapshot's version and revision:
 
 ```sh
 source_sha=$(jq -r .source_sha PUBLIC_SOURCE.json)
-export GOTOOLCHAIN=go1.26.11 GOPROXY=off CGO_ENABLED=0 GOOS=linux GOARCH=amd64
+export GOTOOLCHAIN=go1.26.12 GOPROXY=off CGO_ENABLED=0 GOOS=linux GOARCH=amd64
 flags="-buildid= -X github.com/comail-atproto/comail-relay/pkg/buildinfo.Version=$(cat VERSION) -X github.com/comail-atproto/comail-relay/pkg/buildinfo.Commit=$source_sha"
 for service in relay web labeler label-api webhook-bridge eu-warmer; do
   go build -mod=readonly -trimpath -ldflags="$flags" -o "bin/$service" "./cmd/$service"
