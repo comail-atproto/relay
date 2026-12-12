@@ -2,7 +2,7 @@
 set -euo pipefail
 export GOWORK=off
 export GOPROXY=off
-export GOTOOLCHAIN=go1.26.11
+export GOTOOLCHAIN=go1.26.12
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$repo_root"
 check_source() {
@@ -35,13 +35,13 @@ check_module() {
   printf 'Starting root build\n'
   time go build -mod=readonly ./...
   printf 'Starting root static analysis\n'
-  time staticcheck -go 1.26.11 ./...
+  time staticcheck -go 1.26.12 ./...
 }
 check_operatorclient() {
   (
     cd operatorclient
     go test -race -mod=readonly ./...
-    staticcheck -go 1.26.11 ./...
+    staticcheck -go 1.26.12 ./...
   )
 }
 case "${1:-all}" in
