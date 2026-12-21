@@ -16,7 +16,7 @@ import (
 
 // Configure before the private listener starts; Accounts never receives the
 // signing keys, labeler credential or PDS transport used by these projections.
-func configureConsoleDomainPolicy(api *admin.API, cfg *RelayConfig, labels *relay.LabelChecker, resolver *relay.DIDResolver) {
+func configureConsoleDomainPolicy(api *admin.API, cfg *RelayConfig, labels *relay.LabelChecker, resolver *relay.DIDResolver, invalidateDKIMDNS func(string)) {
 	marqueClient := marque.NewClient(ssrfguard.NewClient(10*time.Second), "", 0)
 	marqueReader := uiadapter.MarqueDetectorAdapter{C: marqueClient}
 	deps := admin.ConsoleDomainDependencies{
@@ -24,6 +24,7 @@ func configureConsoleDomainPolicy(api *admin.API, cfg *RelayConfig, labels *rela
 		DNSVerifier:          dns.NewVerifier(net.DefaultResolver),
 		ControlVerifier:      domain.NewVerifier(relay.HandleResolverAdapter{R: resolver}, net.DefaultResolver),
 		MarqueDetector:       marqueReader,
+		InvalidateDKIMDNS:    invalidateDKIMDNS,
 		RelayPublicIP:        cfg.RelayPublicIP,
 	}
 	if cfg.LabelerURL != "" && cfg.LabelerAdminToken != "" {

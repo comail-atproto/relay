@@ -308,6 +308,12 @@ var ErrRequiredLabelsMissing = errors.New("domain verification is incomplete; ch
 // (false, nil) if labels are missing, or (false, error) if the labeler is unreachable
 // and the cache has expired (fail-closed).
 func (lc *LabelChecker) CheckLabels(ctx context.Context, did string, sendCount int64) (bool, error) {
+	verified, _, err := lc.CheckLabelsWithCache(ctx, did, sendCount)
+	return verified, err
+}
+
+// CheckLabelsWithCache also reports whether the decision came from cache.
+func (lc *LabelChecker) CheckLabelsWithCache(ctx context.Context, did string, sendCount int64) (verified, cached bool, err error) {
 	ttl := lc.newMemberTTL
 	if sendCount >= 100 {
 		ttl = lc.establishedMemberTTL
@@ -319,14 +325,14 @@ func (lc *LabelChecker) CheckLabels(ctx context.Context, did string, sendCount i
 	lc.mu.RUnlock()
 
 	if ok && time.Since(entry.fetchedAt) < ttl {
-		return entry.verified, nil
+		return entry.verified, true, nil
 	}
 
 	// Cache miss or expired — query labeler
-	verified, err := lc.queryLabeler(ctx, did)
+	verified, err = lc.queryLabeler(ctx, did)
 	if err != nil {
 		// Fail-closed: if labeler is unreachable and cache is expired, return error
-		return false, fmt.Errorf("label check failed (fail-closed): %w", err)
+		return false, false, fmt.Errorf("label check failed (fail-closed): %w", err)
 	}
 
 	// Update cache
@@ -337,7 +343,7 @@ func (lc *LabelChecker) CheckLabels(ctx context.Context, did string, sendCount i
 	}
 	lc.mu.Unlock()
 
-	return verified, nil
+	return verified, false, nil
 }
 
 // Reachable returns true if the labeler responded to the last check for any DID.

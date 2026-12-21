@@ -4,6 +4,7 @@ package relay
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"mime/multipart"
 	"net/mail"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/comail-atproto/comail-relay/pkg/featureflags"
 	"github.com/comail-atproto/comail-relay/pkg/relaystore"
 )
 
@@ -29,6 +31,22 @@ func BounceEnhancedStatus(smtpCode int, diagnostic string) string {
 		return status
 	}
 	return class + ".0.0"
+}
+
+// ApplicationBounceDecision applies operator controls and the owner's saved
+// choice. Existing operator-authorized accounts retain the legacy path until
+// their owner saves a preference.
+func ApplicationBounceDecision(ctx context.Context, store *relaystore.Store, did string) (bool, *relaystore.ApplicationBouncePreference, error) {
+	preference, err := store.GetApplicationBouncePreference(ctx, did)
+	if err != nil {
+		return false, nil, err
+	}
+	if preference == nil {
+		return featureflags.OnFor(ctx, featureflags.ApplicationBounces, did), nil, nil
+	}
+	enabled := preference.Enabled && featureflags.ApplicationBounceOwnersManage() &&
+		featureflags.On(ctx, featureflags.ApplicationBouncePreferences)
+	return enabled, preference, nil
 }
 
 // BuildApplicationBounce keeps the application's original return address so it

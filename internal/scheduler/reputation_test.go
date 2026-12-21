@@ -26,11 +26,12 @@ func TestReputationSweepExistingAccountLifecycle(t *testing.T) {
 	}
 	defer st.Close()
 	did := "did:plc:aaaaaaaaaaaaaaaaarhe6zhf"
-	if err := st.UpsertAttestation(ctx, &store.Attestation{DID: did, Domain: "example.com", RelayMember: true, Verified: true, CreatedAt: time.Now()}); err != nil {
+	att := &store.Attestation{DID: did, Domain: "example.com", RelayMember: true, Verified: true, CreatedAt: time.Now()}
+	if err := st.UpsertAttestation(ctx, att); err != nil {
 		t.Fatal(err)
 	}
 	// A future DNS deadline must not delay reputation changes.
-	if err := st.UpdateVerificationState(ctx, did, "example.com", store.VerificationState{Status: "verified", NextCheckAt: time.Now().Add(24 * time.Hour)}); err != nil {
+	if err := st.UpdateVerificationState(ctx, att, store.VerificationState{Status: "verified", NextCheckAt: time.Now().Add(24 * time.Hour)}); err != nil {
 		t.Fatal(err)
 	}
 	signal := &trustsignal.Signal{Version: 1, Tier: "green", Confidence: 1, EvaluatedAt: time.Now()}

@@ -8,7 +8,7 @@ import (
 )
 
 // DKIMEncryptionRotateResult counts rows with legacy private keys encrypted
-// and rows skipped because their keys are already encrypted or empty.
+// and rows skipped because their keys were encrypted, empty, or changed.
 type DKIMEncryptionRotateResult struct {
 	Rotated int `json:"rotated"`
 	Skipped int `json:"skipped"`
@@ -25,19 +25,19 @@ func (s *Store) RotateLegacyDKIMRows(ctx context.Context) (DKIMEncryptionRotateR
 	}
 
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT domain, dkim_rsa_privkey, dkim_ed_privkey FROM domain_mail_state`,
+		`SELECT domain, selector, dkim_rsa_privkey, dkim_ed_privkey FROM domain_mail_state`,
 	)
 	if err != nil {
 		return res, fmt.Errorf("scan domain mail state: %w", err)
 	}
 	type rowSnap struct {
-		domain  string
-		rsa, ed []byte
+		domain, selector string
+		rsa, ed          []byte
 	}
 	var snaps []rowSnap
 	for rows.Next() {
 		var r rowSnap
-		if err := rows.Scan(&r.domain, &r.rsa, &r.ed); err != nil {
+		if err := rows.Scan(&r.domain, &r.selector, &r.rsa, &r.ed); err != nil {
 			rows.Close()
 			return res, fmt.Errorf("scan row: %w", err)
 		}
@@ -71,11 +71,19 @@ func (s *Store) RotateLegacyDKIMRows(ctx context.Context) (DKIMEncryptionRotateR
 			}
 			newEd = enc
 		}
-		if _, err := s.db.ExecContext(ctx,
-			`UPDATE domain_mail_state SET dkim_rsa_privkey = ?, dkim_ed_privkey = ? WHERE domain = ?`,
-			newRSA, newEd, r.domain,
-		); err != nil {
+		result, err := s.db.ExecContext(ctx,
+			`UPDATE domain_mail_state SET dkim_rsa_privkey = ?, dkim_ed_privkey = ?
+			WHERE domain = ? AND selector = ? AND dkim_rsa_privkey = ? AND dkim_ed_privkey = ?`,
+			newRSA, newEd, r.domain, r.selector, r.rsa, r.ed,
+		)
+		if err != nil {
 			return res, fmt.Errorf("update %s: %w", r.domain, err)
+		}
+		if n, err := result.RowsAffected(); err != nil {
+			return res, fmt.Errorf("count updated rows for %s: %w", r.domain, err)
+		} else if n == 0 {
+			res.Skipped++
+			continue
 		}
 		res.Rotated++
 	}

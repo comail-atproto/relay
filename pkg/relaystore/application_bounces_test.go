@@ -121,6 +121,50 @@ func TestApplicationBounce_LateFailureSurvivesSMTPAcceptanceCallback(t *testing.
 	}
 }
 
+func TestApplicationBounce_PurgeKeepsPendingReportsAndQueuedDeliveries(t *testing.T) {
+	s, m, route := applicationBounceFixture(t)
+	now := time.Now().UTC()
+	m.CreatedAt = now.Add(-90 * 24 * time.Hour)
+	id, err := s.InsertMessageWithBounceRoute(t.Context(), m, route)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateMessageStatusWithBounce(t.Context(), id, MsgBounced, 550, "5.1.10", "recipient domain has no MX"); err != nil {
+		t.Fatal(err)
+	}
+	// A fresh report for an old bounced row must not be cascaded away by the
+	// retention purge.
+	if n, err := s.PurgeOldMessages(t.Context(), now.Add(-30*24*time.Hour)); err != nil || n != 0 {
+		t.Fatalf("purge with pending report = %d, %v; want preserved", n, err)
+	}
+	reports, err := s.PendingApplicationBounces(t.Context(), 50)
+	if err != nil || len(reports) != 1 {
+		t.Fatalf("pending reports = %+v, %v", reports, err)
+	}
+	if err := s.EnqueueApplicationBounce(t.Context(), reports[0], []byte("application feedback")); err != nil {
+		t.Fatal(err)
+	}
+	// The queued webhook delivery still needs the report to authorize its POST.
+	if n, err := s.PurgeOldMessages(t.Context(), now.Add(-30*24*time.Hour)); err != nil || n != 0 {
+		t.Fatalf("purge with queued delivery = %d, %v; want preserved", n, err)
+	}
+	rows, err := s.DueInboundWebhookDeliveries(t.Context(), now.Add(time.Minute), 50)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("queued deliveries = %d, %v", len(rows), err)
+	}
+	if err := s.MarkInboundWebhookDeadLetter(t.Context(), rows[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	// Once the delivery is terminal the message and its report can go.
+	if n, err := s.PurgeOldMessages(t.Context(), now.Add(-30*24*time.Hour)); err != nil || n != 1 {
+		t.Fatalf("purge after terminal delivery = %d, %v; want 1", n, err)
+	}
+	var reportsLeft int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM application_bounce_reports`).Scan(&reportsLeft); err != nil || reportsLeft != 0 {
+		t.Fatalf("reports left = %d, %v", reportsLeft, err)
+	}
+}
+
 func TestApplicationBounce_NoHistoricalReplayAndCascadeErasure(t *testing.T) {
 	s, m, route := applicationBounceFixture(t)
 	m.Status = MsgBounced
@@ -137,6 +181,9 @@ func TestApplicationBounce_NoHistoricalReplayAndCascadeErasure(t *testing.T) {
 	if err != nil || len(reports) != 0 {
 		t.Fatalf("historical reports %+v %v", reports, err)
 	}
+	if err := s.SetApplicationBouncePreference(t.Context(), m.MemberDID, true); err != nil {
+		t.Fatal(err)
+	}
 	id, err := s.InsertMessageWithBounceRoute(t.Context(), m, route)
 	if err != nil {
 		t.Fatal(err)
@@ -150,6 +197,9 @@ func TestApplicationBounce_NoHistoricalReplayAndCascadeErasure(t *testing.T) {
 	var count int
 	if err := s.db.QueryRow(`SELECT COUNT(*) FROM application_bounce_reports`).Scan(&count); err != nil || count != 0 {
 		t.Fatalf("erased account left reports: %d %v", count, err)
+	}
+	if preference, err := s.GetApplicationBouncePreference(t.Context(), m.MemberDID); err != nil || preference != nil {
+		t.Fatalf("erased account left a preference: %+v %v", preference, err)
 	}
 }
 
@@ -210,8 +260,10 @@ func TestApplicationBounce_DeliveryProvenanceSurvivesMigrationAndMessagePurge(t 
 			t.Fatal(err)
 		}
 	}
-	if deleted, err := s.PurgeOldMessages(t.Context(), now.Add(-30*24*time.Hour)); err != nil || deleted != 1 {
-		t.Fatalf("purged=%d error=%v", deleted, err)
+	// The queued application delivery still needs its report, so retention
+	// must keep the message row and the report it cascades from.
+	if deleted, err := s.PurgeOldMessages(t.Context(), now.Add(-30*24*time.Hour)); err != nil || deleted != 0 {
+		t.Fatalf("purged=%d error=%v, want queued delivery preserved", deleted, err)
 	}
 	rows, err := s.DueInboundWebhookDeliveries(t.Context(), now.Add(time.Minute), 50)
 	if err != nil || len(rows) != 2 {
@@ -222,9 +274,111 @@ func TestApplicationBounce_DeliveryProvenanceSurvivesMigrationAndMessagePurge(t 
 			t.Fatalf("lost delivery provenance: %+v", row)
 		}
 		if row.ID != ordinaryID {
-			if report, err := s.ApplicationBounceForDelivery(t.Context(), row.ID); err != nil || report != nil {
-				t.Fatalf("purged authorization context: %+v %v", report, err)
+			if report, err := s.ApplicationBounceForDelivery(t.Context(), row.ID); err != nil || report == nil {
+				t.Fatalf("lost authorization context: %+v %v", report, err)
 			}
 		}
+	}
+}
+
+func TestApplicationBounce_PurgeBoundsAbandonedPendingReports(t *testing.T) {
+	s, m, route := applicationBounceFixture(t)
+	now := time.Now().UTC()
+
+	freshMsg := *m
+	freshMsg.CreatedAt = now.Add(-90 * 24 * time.Hour)
+	freshMsg.MessageID = "<fresh-report@forum.test>"
+	freshID, err := s.InsertMessageWithBounceRoute(t.Context(), &freshMsg, route)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateMessageStatusWithBounce(t.Context(), freshID, MsgBounced, 550, "5.1.10", "recipient domain has no MX"); err != nil {
+		t.Fatal(err)
+	}
+
+	abandonedMsg := *m
+	abandonedMsg.CreatedAt = now.Add(-90 * 24 * time.Hour)
+	abandonedMsg.MessageID = "<abandoned-report@forum.test>"
+	abandonedID, err := s.InsertMessageWithBounceRoute(t.Context(), &abandonedMsg, route)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateMessageStatusWithBounce(t.Context(), abandonedID, MsgBounced, 550, "5.1.10", "recipient domain has no MX"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE application_bounce_reports SET failed_at = ? WHERE message_row_id = ?`, formatTime(now.Add(-45*24*time.Hour)), abandonedID); err != nil {
+		t.Fatal(err)
+	}
+
+	// A fresh pending report (failed_at at/after the 30-day cutoff)
+	// still preserves its old message, but an unhandled report older
+	// than the cutoff must not pin its message forever.
+	if n, err := s.PurgeOldMessages(t.Context(), now.Add(-30*24*time.Hour)); err != nil || n != 1 {
+		t.Fatalf("purge = %d, %v; want 1 (only the abandoned-report message)", n, err)
+	}
+	if msg, err := s.GetMessage(t.Context(), freshID); err != nil || msg == nil {
+		t.Fatalf("fresh-report message was purged: %+v, %v", msg, err)
+	}
+	if msg, err := s.GetMessage(t.Context(), abandonedID); err != nil || msg != nil {
+		t.Fatalf("abandoned-report message remains after purge: %+v, %v", msg, err)
+	}
+	var reportsLeft int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM application_bounce_reports`).Scan(&reportsLeft); err != nil || reportsLeft != 1 {
+		t.Fatalf("reports left = %d, %v; want only the fresh report", reportsLeft, err)
+	}
+}
+
+func TestApplicationBounce_EnqueueDiscardsReportWhenTargetInvalidated(t *testing.T) {
+	s, m, route := applicationBounceFixture(t)
+	var ids []int64
+	for _, messageID := range []string{"<discard-endpoint@forum.test>", "<discard-route@forum.test>"} {
+		msg := *m
+		msg.MessageID = messageID
+		id, err := s.InsertMessageWithBounceRoute(t.Context(), &msg, route)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.UpdateMessageStatusWithBounce(t.Context(), id, MsgBounced, 550, "5.1.1", "unknown recipient"); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	reports, err := s.PendingApplicationBounces(t.Context(), 50)
+	if err != nil || len(reports) != 2 {
+		t.Fatalf("pending reports = %+v, %v; want 2", reports, err)
+	}
+	byID := make(map[int64]ApplicationBounceReport, len(reports))
+	for _, report := range reports {
+		byID[report.MessageRowID] = report
+	}
+
+	// The endpoint is disabled after the worker's preflight: the
+	// enqueue insert queues nothing, so the report is discarded
+	// instead of left pending forever.
+	if err := s.DisableInboundWebhookEndpoint(t.Context(), byID[ids[0]].EndpointID, m.MemberDID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnqueueApplicationBounce(t.Context(), byID[ids[0]], []byte("application feedback")); err != nil {
+		t.Fatal(err)
+	}
+	pending, err := s.PendingApplicationBounces(t.Context(), 50)
+	if err != nil || len(pending) != 1 || pending[0].MessageRowID != ids[1] {
+		t.Fatalf("pending after disabled-endpoint enqueue = %+v, %v; want only the second report", pending, err)
+	}
+
+	// The route is revoked before the second enqueue: the target is
+	// inactive, so that report is discarded too.
+	if err := s.RevokeInboundRoute(t.Context(), route, m.MemberDID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnqueueApplicationBounce(t.Context(), byID[ids[1]], []byte("application feedback")); err != nil {
+		t.Fatal(err)
+	}
+	pending, err = s.PendingApplicationBounces(t.Context(), 50)
+	if err != nil || len(pending) != 0 {
+		t.Fatalf("pending after revoked-route enqueue = %+v, %v; want none", pending, err)
+	}
+	if rows, err := s.DueInboundWebhookDeliveries(t.Context(), time.Now().UTC().Add(time.Minute), 50); err != nil || len(rows) != 0 {
+		t.Fatalf("queued deliveries = %+v, %v; want none", rows, err)
 	}
 }

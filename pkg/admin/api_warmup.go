@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 
 	didpkg "github.com/comail-atproto/comail-relay/pkg/did"
 	"github.com/comail-atproto/comail-relay/pkg/loghash"
@@ -55,7 +56,16 @@ func (a *API) handleWarmup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	did := r.URL.Query().Get("did")
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		http.Error(w, "invalid warmup query", http.StatusBadRequest)
+		return
+	}
+	if query.Has("domain") {
+		http.Error(w, "warmup domain selection requires the operator socket", http.StatusBadRequest)
+		return
+	}
+	did := query.Get("did")
 	if did == "" {
 		http.Error(w, "did query parameter required", http.StatusBadRequest)
 		return

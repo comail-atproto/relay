@@ -66,6 +66,57 @@ func TestReviewSentinelFalsePositive(t *testing.T) {
 	}
 }
 
+func TestReviewSentinelFalsePositiveIgnoresActiveBypassAlert(t *testing.T) {
+	s := testStore(t)
+	ctx := t.Context()
+	const did = "did:plc:review"
+	now := time.Now().UTC()
+	if err := seedSentinelHold(ctx, s, did, "sentinel:red:volume_spike"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordSentinelSubmission(ctx, did, 1, "", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateSentinelTier(ctx, did, "red", 0, now); err != nil {
+		t.Fatal(err)
+	}
+	volume := seedSentinelReview(t, s, "volume_spike")
+	bypass := seedSentinelReview(t, s, SentinelRuleTransactionalBypass)
+	result, err := s.ReviewSentinelFalsePositive(ctx, did, volume, "operator", "approved campaign", now)
+	if err != nil || !result.Changed || !result.Reactivated || result.Tier != "green" {
+		t.Fatalf("review = %+v, %v, want green tier and reactivation", result, err)
+	}
+	alerts, err := s.ListSentinelAlerts(ctx, SentinelAlertFilter{MemberDID: did, Status: SentinelAlertStatusActive})
+	if err != nil || len(alerts) != 1 || alerts[0].ID != bypass {
+		t.Fatalf("active alerts = %+v, %v, want only the bypass alert", alerts, err)
+	}
+}
+
+func TestReviewSentinelBypassAlertPreservesSenderTier(t *testing.T) {
+	s := testStore(t)
+	ctx := t.Context()
+	const did = "did:plc:review"
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := s.InsertMember(ctx, &Member{DID: did, Status: StatusActive}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordSentinelSubmission(ctx, did, 1, "", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateSentinelTier(ctx, did, "yellow", 1, now); err != nil {
+		t.Fatal(err)
+	}
+	bypass := seedSentinelReview(t, s, SentinelRuleTransactionalBypass)
+	result, err := s.ReviewSentinelFalsePositive(ctx, did, bypass, "operator", "expected bypasses", now.Add(time.Hour))
+	if err != nil || !result.Changed || result.Reactivated || result.Tier != "yellow" {
+		t.Fatalf("review = %+v, %v, want review with unchanged yellow tier", result, err)
+	}
+	profile, err := s.GetSentinelProfile(ctx, did)
+	if err != nil || profile.Tier != "yellow" || profile.CleanWindows != 1 || !profile.TierChangedAt.Equal(now) {
+		t.Fatalf("profile = %+v, %v, want yellow tier with one clean window", profile, err)
+	}
+}
+
 func TestReviewSentinelFalsePositivePreservesOtherBlocks(t *testing.T) {
 	const did = "did:plc:review"
 	for _, other := range []string{"bounce_surge", "operator hold", "bounce rate too high"} {

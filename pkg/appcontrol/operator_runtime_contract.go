@@ -31,6 +31,16 @@ type OperatorRuntime interface {
 	UnblockSentinel(ctx context.Context, did, actor string) (SentinelUnblock, error)
 	// Optional: older authorities cannot review false positives.
 	ReviewSentinelAlert(ctx context.Context, did string, alertID int64, reason, actor string) (relaystore.SentinelReviewResult, error)
+	// Optional: support configuration can be rolled out independently.
+	ListSupportPolicies(ctx context.Context) ([]relaystore.SupportPolicy, error)
+	// Optional: explicit support assignment does not change billing or safety.
+	AssignSupportTier(ctx context.Context, did, tier, reason, actor string) error
+	// Optional: owner-safe effective support policy.
+	GetSenderSupport(ctx context.Context, did string) (relaystore.MemberSupport, error)
+	// Optional: Osprey review requires the provider's revision-aware review API.
+	GetOspreyReview(ctx context.Context, did string) (relay.OspreyReviewSnapshot, error)
+	// Optional: clears only the reviewed label generation.
+	ReviewOspreyLabel(ctx context.Context, did, label, revision, reason, actor string) (bool, error)
 
 	GetFlagDefinitions(ctx context.Context) ([]FlagDefinition, error)
 	GetFlagsState(ctx context.Context) (FlagsState, error)
@@ -46,6 +56,44 @@ type OperatorRuntime interface {
 	WarmupStatus(ctx context.Context) (WarmupRuntimeStatus, error)
 	SetWarmupPaused(ctx context.Context, paused bool) error
 	FireTestPage(ctx context.Context) (string, error)
+
+	// Optional: older authorities do not expose Inbox sending controls.
+	GetInboxSendingPause(ctx context.Context, did string) (relaystore.InboxSendingPause, error)
+	// Optional: older authorities do not expose Inbox sending controls.
+	SetInboxSendingPause(ctx context.Context, did string, paused bool, reason, actor string) (relaystore.InboxSendingPause, error)
+	// Optional: the sending-health drilldown requires a newer Relay.
+	GetMemberSendingHealth(ctx context.Context, did string) (*MemberSendingHealth, error)
+	// Optional: the audited domain unpause requires a newer Relay.
+	UnpauseSendingDomain(ctx context.Context, did, domain string, pausedAt time.Time, previousReason, reason, actor string) error
+}
+
+type MemberSendingHealth struct {
+	Status, AccountClass string
+	Gates                []SendingGate
+	Domains              map[string]DomainSendingHealth
+	SentinelTier         string
+	Alerts               []relaystore.SentinelAlert
+}
+
+type DomainSendingHealth struct {
+	CanSend, PauseRecorded bool
+	PausedAt               time.Time
+	PauseReason            string
+	Gates                  []SendingGate
+	Activity               relaystore.SendingActivity
+	Notifications          []relaystore.HealthNotification
+}
+
+type SendingGate struct {
+	Code, Explanation, Source string
+	Blocks                    bool
+	Since                     time.Time
+}
+
+// OperatorWarmupRuntime is the optional member warmup domain capability.
+type OperatorWarmupRuntime interface {
+	ListMemberWarmupDomains(ctx context.Context, did string) ([]string, error)
+	SendWarmupForDomain(ctx context.Context, did, domain string) (*relay.WarmupResult, error)
 }
 
 type FlagAuditEntry struct {

@@ -310,6 +310,8 @@ CREATE TABLE fbl_report_claims (
 
 CREATE TABLE pds_submission_accounting (member_did TEXT NOT NULL, operation_key TEXT NOT NULL, recipient_key TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('uncharged','charged')), message_id INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(member_did,operation_key,recipient_key));
 
+CREATE TABLE pds_local_delivery_targets (member_did TEXT NOT NULL, operation_key TEXT NOT NULL, recipient_key TEXT NOT NULL, target TEXT NOT NULL CHECK(target<>''), PRIMARY KEY(member_did,operation_key,recipient_key));
+
 CREATE TABLE accounts_mail_receipts(id TEXT PRIMARY KEY,digest TEXT NOT NULL,did TEXT NOT NULL,created_at INTEGER NOT NULL);
 
 CREATE TABLE account_notice_receipts (
@@ -319,6 +321,9 @@ CREATE TABLE account_notice_receipts (
 CREATE TABLE sentinel_alert_reviews (
  alert_id INTEGER PRIMARY KEY REFERENCES sentinel_alerts(id) ON DELETE CASCADE,
  actor TEXT NOT NULL, reason TEXT NOT NULL, reviewed_at TEXT NOT NULL);
+
+CREATE TABLE member_support_tiers (
+ member_did TEXT PRIMARY KEY, tier TEXT NOT NULL, updated_at TEXT NOT NULL);
 
 CREATE TABLE member_mail_state (
 	member_did TEXT PRIMARY KEY,
@@ -607,7 +612,7 @@ CREATE TABLE sentinel_profiles (
 			first_seen                 TEXT NOT NULL,
 			last_seen                  TEXT NOT NULL,
 			updated_at                 TEXT NOT NULL
-		, clean_windows INTEGER NOT NULL DEFAULT 0);
+		, clean_windows INTEGER NOT NULL DEFAULT 0, window_suppression_bypasses INTEGER NOT NULL DEFAULT 0);
 
 CREATE TABLE sentinel_window_fingerprints (
 			member_did          TEXT NOT NULL,

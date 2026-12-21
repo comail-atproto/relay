@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -32,15 +33,16 @@ type fakeMXFleet struct {
 	// block to keep the session open.
 	hold func(domain string)
 
-	mu       sync.Mutex
-	open     int
-	peak     int
-	rcpts    map[string][]string
-	messages map[string]int
+	mu             sync.Mutex
+	open           int
+	peak           int
+	rcpts          map[string][]string
+	messages       map[string]int
+	lookups, dials map[string]int
 }
 
 func newFakeMXFleet(t *testing.T) *fakeMXFleet {
-	return &fakeMXFleet{t: t, rcpts: map[string][]string{}, messages: map[string]int{}}
+	return &fakeMXFleet{t: t, rcpts: map[string][]string{}, messages: map[string]int{}, lookups: map[string]int{}, dials: map[string]int{}}
 }
 
 // countedConn counts a session as open until the relay closes its side, so
@@ -62,6 +64,9 @@ func (c *countedConn) Close() error {
 }
 
 func (f *fakeMXFleet) lookup(_ context.Context, domain string) ([]*net.MX, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lookups[domain]++
 	return []*net.MX{{Host: "mx." + domain}}, nil
 }
 
@@ -73,6 +78,7 @@ func (f *fakeMXFleet) dial(_ context.Context, address string) (net.Conn, error) 
 	domain := strings.TrimPrefix(host, "mx.")
 	client, server := net.Pipe()
 	f.mu.Lock()
+	f.dials[domain]++
 	f.open++
 	f.peak = max(f.peak, f.open)
 	f.mu.Unlock()
@@ -407,5 +413,48 @@ func TestPDSSubmissionCancelledRequestEndsEveryDelivery(t *testing.T) {
 			t.Fatalf("%d SMTP sessions still open after cancel", open)
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestPDSSubmissionSharesReleaseAndSMTPWithinOneSend(t *testing.T) {
+	rig := newPDSParallelRig(t)
+	var checks atomic.Int32
+	check := authoritativeMemberSafetyPolicyCheck(rig.h.accounts, rig.h.ospreyEnforcer, memberSafetyPolicyDeps{labels: rig.h.labelChecker, domainControlCheck: rig.h.senderDomainControlErr})
+	rig.h.queue.SetReleaseAuthorizer(rig.h.releaseAuthorizer(func(ctx context.Context, did, domain string) error {
+		checks.Add(1)
+		return check(ctx, did, domain)
+	}))
+	recipients := []string{"held@one.example"}
+	if err := rig.store.InsertSuppression(t.Context(), rig.did, recipients[0], relaystore.SuppressionSourceBounce); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 9 {
+		recipients = append(recipients, fmt.Sprintf("user%d@d%d.example", i, i%2))
+	}
+	for send := 1; send <= 2; send++ {
+		code, outcomes := rig.submit(t, t.Context(), fmt.Sprintf("reuse-%d", send), recipients)
+		if code != 200 || len(outcomes) != len(recipients) {
+			t.Fatalf("status %d, outcomes %+v", code, outcomes)
+		}
+		for i, o := range outcomes {
+			want := "accepted"
+			if i == 0 {
+				want = "failed"
+			}
+			if o.Status != want || o.Recipient != recipients[i] {
+				t.Fatalf("outcome %d = %+v", i, o)
+			}
+		}
+		if got := int(checks.Load()); got != send {
+			t.Errorf("release checks = %d, want %d", got, send)
+		}
+		for _, domain := range []string{"d0.example", "d1.example"} {
+			if rig.fleet.lookups[domain] != send || rig.fleet.dials[domain] != send {
+				t.Errorf("%s lookups=%d dials=%d, want %d each", domain, rig.fleet.lookups[domain], rig.fleet.dials[domain], send)
+			}
+		}
+		if rig.fleet.dials["one.example"] != 0 || rig.fleet.open != 0 {
+			t.Fatal("suppressed domain contacted or SMTP connection left open")
+		}
 	}
 }

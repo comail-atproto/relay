@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -28,6 +29,8 @@ type Config struct {
 	SigningKeyPath   string        `json:"signingKeyPath"`
 	ReverifyInterval time.Duration `json:"reverifyInterval"`
 	AdminToken       string        `json:"adminToken"`
+
+	PrivateFixture *PrivateFixtureConfig `json:"privateFixture"`
 	// OperatorWebhookURL, when set, receives signed JSON notifications for
 	// operator-facing events (e.g. key rotations, security alerts). Must be
 	// https:// or http://localhost — see ValidateWebhookURL.
@@ -64,6 +67,15 @@ type Config struct {
 	RelayReputationToken string `json:"relayReputationToken"`
 }
 
+type PrivateFixtureConfig struct {
+	PLCOrigin    string `json:"plcOrigin"`
+	PDSOrigin    string `json:"pdsOrigin"`
+	SocketPath   string `json:"socketPath"`
+	CAFile       string `json:"caFile"`
+	HandleDomain string `json:"handleDomain"`
+	DNSAddress   string `json:"dnsAddress"`
+}
+
 type configJSON struct {
 	ListenAddr                string `json:"listenAddr"`
 	StateDir                  string `json:"stateDir"`
@@ -79,6 +91,8 @@ type configJSON struct {
 	PDSRecheckRequestDelay    string `json:"pdsRecheckRequestDelay"`
 	RelayReputationURL        string `json:"relayReputationURL"`
 	RelayReputationToken      string `json:"relayReputationToken"`
+
+	PrivateFixture *PrivateFixtureConfig `json:"privateFixture"`
 }
 
 func Load(path string) (*Config, error) {
@@ -101,6 +115,7 @@ func Load(path string) (*Config, error) {
 		ListenAddr:            raw.ListenAddr,
 		StateDir:              raw.StateDir,
 		JetstreamURL:          raw.JetstreamURL,
+		PrivateFixture:        raw.PrivateFixture,
 		SigningKeyPath:        raw.SigningKeyPath,
 		AdminToken:            raw.AdminToken,
 		OperatorWebhookURL:    raw.OperatorWebhookURL,
@@ -165,8 +180,19 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("operatorWebhookURL is set but operatorWebhookSecret is empty (unsigned webhooks are not permitted)")
 	}
 
+	if cfg.PrivateFixture != nil && cfg.JetstreamURL != "off" && !fixtureJetstreamURL(cfg.JetstreamURL, cfg.PrivateFixture.HandleDomain) {
+		return nil, errors.New("private fixture: jetstreamURL must select the fixture Jetstream or be off")
+	}
+
 	cfg.applyDefaults()
 	return cfg, nil
+}
+
+func fixtureJetstreamURL(raw, domain string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && u.Scheme == "wss" && u.User == nil && u.RawQuery == "" &&
+		!u.ForceQuery && u.Fragment == "" && u.Path == "/subscribe" && u.Port() == "" &&
+		domain != "" && strings.HasSuffix(u.Host, "."+domain)
 }
 
 // RequireAdminToken returns ErrNoAdminToken when no admin token is

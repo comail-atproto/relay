@@ -65,6 +65,18 @@ func (h *pdsHost) call(ctx context.Context, path string, input, output any, limi
 	}
 	req.Header.Set("Authorization", "Bearer "+h.token)
 	req.Header.Set("Content-Type", "application/json")
+	switch request := input.(type) {
+	case pdsClaimRequest:
+		mode := "1"
+		if request.readAfterPreparation {
+			mode = "revalidate"
+		}
+		req.Header.Set("X-Comail-Claim-Message", mode)
+	case pdsMessageRequest:
+		if request.snapshotID != "" {
+			req.Header.Set("X-Comail-Claim-Snapshot", request.snapshotID)
+		}
+	}
 	resp, err := h.client.Do(req)
 	if err != nil {
 		return err
@@ -112,10 +124,14 @@ type pdsIntent struct {
 	NotBefore        string   `json:"notBefore,omitempty"`
 	DSNNotify        []string `json:"dsnNotify,omitempty"`
 }
+
+// An accepted pdsOutcome has an SMTP 2xx code, or the digest of a verified
+// Inbox receipt when the message skipped SMTP.
 type pdsOutcome struct {
 	Recipient string `json:"recipient"`
 	Status    string `json:"status"`
 	SMTPCode  int    `json:"smtpCode,omitempty"`
+	Receipt   string `json:"receipt,omitempty"`
 }
 type pdsDecision struct {
 	Attempt          uint32       `json:"attempt"`
@@ -134,33 +150,42 @@ type pdsState struct {
 	Decisions     []pdsDecision `json:"decisions"`
 	Status        string        `json:"status"`
 	Attempt       uint32        `json:"attempt"`
+	message       json.RawMessage
 }
 type pdsClaim struct {
-	TargetDigest  string   `json:"-"`
-	OperationID   string   `json:"operationId"`
-	RequestDigest string   `json:"requestDigest"`
-	Attempt       uint32   `json:"attempt"`
-	ClaimToken    string   `json:"claimToken"`
-	Recipients    []string `json:"recipients"`
+	readAfterPreparation bool
+	TargetDigest         string   `json:"-"`
+	OperationID          string   `json:"operationId"`
+	RequestDigest        string   `json:"requestDigest"`
+	Attempt              uint32   `json:"attempt"`
+	ClaimToken           string   `json:"claimToken"`
+	Recipients           []string `json:"recipients"`
+}
+
+type pdsClaimRequest struct {
+	Version int       `json:"version"`
+	Target  pdsTarget `json:"target"`
+	pdsClaim
 }
 
 func (h *pdsHost) claim(ctx context.Context, target pdsTarget, claim pdsClaim) (pdsState, error) {
-	request := struct {
-		Version int       `json:"version"`
-		Target  pdsTarget `json:"target"`
-		pdsClaim
-	}{3, target, claim}
+	request := pdsClaimRequest{3, target, claim}
 	var response struct {
-		Version    int       `json:"version"`
-		ProviderID string    `json:"providerId"`
-		Target     pdsTarget `json:"target"`
-		Result     pdsState  `json:"result"`
-		ClaimToken string    `json:"claimToken"`
+		Version    int             `json:"version"`
+		ProviderID string          `json:"providerId"`
+		Target     pdsTarget       `json:"target"`
+		Result     json.RawMessage `json:"result"`
+		ClaimToken string          `json:"claimToken"`
+		Message    json.RawMessage `json:"message"`
 	}
-	if err := h.call(ctx, "/v3/submissions/claim", request, &response, 1<<20); err != nil {
+	defer func() { clear(response.Message) }()
+	if err := h.call(ctx, "/v3/submissions/claim", request, &response, 15<<20); err != nil {
 		return pdsState{}, err
 	}
-	state := response.Result
+	var state pdsState
+	if len(response.Result) > 1<<20 || json.Unmarshal(response.Result, &state) != nil {
+		return pdsState{}, errors.New("invalid PDS submission claim")
+	}
 	if response.Version != 3 || response.ProviderID != target.ProviderID || response.Target != target || response.ClaimToken != claim.ClaimToken || state.OperationID != claim.OperationID || state.Intent.OperationID != claim.OperationID || state.RequestDigest != claim.RequestDigest || state.Attempt != claim.Attempt || state.SubmissionID == "" {
 		return pdsState{}, errors.New("PDS submission claim mismatch")
 	}
@@ -172,33 +197,76 @@ func (h *pdsHost) claim(ctx context.Context, target pdsTarget, claim pdsClaim) (
 	if decision.Attempt != claim.Attempt || decision.Decision != "send" || decision.ClaimTokenSHA256 != "sha256-"+hex.EncodeToString(sum[:]) || !validPDSHostTime(decision.ClaimedAt) || decision.CompletedAt != "" || !slices.Equal(decision.Recipients, claim.Recipients) || len(decision.Result) != 0 {
 		return pdsState{}, errors.New("PDS submission decision mismatch")
 	}
+	if !bytes.Equal(response.Message, []byte("null")) {
+		state.message, response.Message = response.Message, nil
+	}
 	return state, nil
 }
 
+type pdsMessageRequest struct {
+	snapshotID    string
+	Version       int       `json:"version"`
+	Target        pdsTarget `json:"target"`
+	OperationID   string    `json:"operationId"`
+	RequestDigest string    `json:"requestDigest"`
+	Attempt       uint32    `json:"attempt"`
+	ClaimToken    string    `json:"claimToken"`
+}
+
+type pdsMessageResponse struct {
+	SnapshotID       string    `json:"snapshotId,omitempty"`
+	Version          int       `json:"version"`
+	ProviderID       string    `json:"providerId"`
+	Target           pdsTarget `json:"target"`
+	SubmissionID     string    `json:"submissionId"`
+	OperationID      string    `json:"operationId"`
+	Attempt          uint32    `json:"attempt"`
+	LogicalMessageID string    `json:"logicalMessageId"`
+	Fingerprint      string    `json:"fingerprint"`
+	Raw              []byte    `json:"raw"`
+}
+
+func (response pdsMessageResponse) matches(target pdsTarget, claim pdsClaim, state pdsState) bool {
+	return response.Version == 3 && response.ProviderID == target.ProviderID && response.Target == target &&
+		response.SubmissionID == state.SubmissionID && response.OperationID == claim.OperationID && response.Attempt == claim.Attempt &&
+		response.LogicalMessageID == state.Intent.LogicalMessageID && response.Fingerprint == state.Intent.Fingerprint
+}
+
 func (h *pdsHost) message(ctx context.Context, target pdsTarget, claim pdsClaim, state pdsState) ([]byte, error) {
-	request := struct {
-		Version       int       `json:"version"`
-		Target        pdsTarget `json:"target"`
-		OperationID   string    `json:"operationId"`
-		RequestDigest string    `json:"requestDigest"`
-		Attempt       uint32    `json:"attempt"`
-		ClaimToken    string    `json:"claimToken"`
-	}{3, target, claim.OperationID, claim.RequestDigest, claim.Attempt, claim.ClaimToken}
-	var response struct {
-		Version          int       `json:"version"`
-		ProviderID       string    `json:"providerId"`
-		Target           pdsTarget `json:"target"`
-		SubmissionID     string    `json:"submissionId"`
-		OperationID      string    `json:"operationId"`
-		Attempt          uint32    `json:"attempt"`
-		LogicalMessageID string    `json:"logicalMessageId"`
-		Fingerprint      string    `json:"fingerprint"`
-		Raw              []byte    `json:"raw"`
+	var cached pdsMessageResponse
+	if state.message != nil {
+		if len(state.message) > 14<<20 || json.Unmarshal(state.message, &cached) != nil || !cached.matches(target, claim, state) || len(cached.Raw) == 0 || len(cached.Raw) > 10<<20 {
+			clear(cached.Raw)
+			return nil, errors.New("invalid PDS submission message")
+		}
+		if !claim.readAfterPreparation {
+			return cached.Raw, nil
+		}
 	}
-	if err := h.call(ctx, "/v3/submissions/message", request, &response, 14<<20); err != nil {
+
+	// Accounting can outlast a move or deletion. Only the host can confirm
+	// that the claim and the message are still current in Sent.
+	request := pdsMessageRequest{
+		Version: 3, Target: target, OperationID: claim.OperationID,
+		RequestDigest: claim.RequestDigest, Attempt: claim.Attempt, ClaimToken: claim.ClaimToken,
+	}
+	if localDeliveryDigest.MatchString(cached.SnapshotID) {
+		request.snapshotID = cached.SnapshotID
+	}
+	var response pdsMessageResponse
+	err := h.call(ctx, "/v3/submissions/message", request, &response, 14<<20)
+	if err == nil && !response.matches(target, claim, state) {
+		err = errors.New("PDS submission message mismatch")
+	}
+	if err == nil && request.snapshotID != "" && response.SnapshotID == request.snapshotID && response.Raw == nil {
+		return cached.Raw, nil
+	}
+	clear(cached.Raw)
+	if err != nil {
+		clear(response.Raw)
 		return nil, err
 	}
-	if response.Version != 3 || response.ProviderID != target.ProviderID || response.Target != target || response.SubmissionID != state.SubmissionID || response.OperationID != claim.OperationID || response.Attempt != claim.Attempt || response.LogicalMessageID != state.Intent.LogicalMessageID || response.Fingerprint != state.Intent.Fingerprint || len(response.Raw) == 0 || len(response.Raw) > 10<<20 {
+	if response.SnapshotID != "" || len(response.Raw) == 0 || len(response.Raw) > 10<<20 {
 		clear(response.Raw)
 		return nil, errors.New("PDS submission message mismatch")
 	}

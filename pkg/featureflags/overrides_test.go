@@ -219,6 +219,60 @@ func TestStartOverridesWatcher_LiveReloadAndRevert(t *testing.T) {
 	}
 }
 
+func TestStartOverridesWatcher_DoesNotRestoreLegacyBounceOptIn(t *testing.T) {
+	const did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"
+	path := filepath.Join(t.TempDir(), "flag-overrides.json")
+	Init(nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	loading := make(chan struct{})
+	release := make(chan struct{})
+	enabled := make(chan bool, 1)
+	startOverridesWatcher(ctx, path, 10*time.Millisecond, func(path string) (*Overrides, error) {
+		ov, err := LoadOverridesFile(path)
+		select {
+		case <-release:
+			enabled <- OnFor(ctx, ApplicationBounces, did)
+		default:
+			close(loading)
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+		}
+		return ov, err
+	})
+
+	on := Override{Rollout: intPtr(0), DIDs: []string{did}}
+	if err := WriteSingleOverride(path, ApplicationBounces, on); err != nil {
+		t.Fatal(err)
+	}
+	ApplyOverrides(OverridesFromMap(map[string]Override{ApplicationBounces: on}))
+	select {
+	case <-loading:
+	case <-ctx.Done():
+		t.Fatal("watcher did not read the old allowlist")
+	}
+
+	if err := WriteSingleOverride(path, ApplicationBounces, Override{Rollout: intPtr(0)}); err != nil {
+		t.Fatal(err)
+	}
+	off, err := LoadOverridesFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ApplyOverrides(off)
+	close(release)
+	select {
+	case got := <-enabled:
+		if got {
+			t.Fatal("watcher restored the account's legacy opt-in")
+		}
+	case <-ctx.Done():
+		t.Fatal("watcher did not check the updated allowlist")
+	}
+}
+
 // eventually polls until the expected result or a two-second deadline.
 func eventually(t *testing.T, cond func() bool, want bool) bool {
 	t.Helper()

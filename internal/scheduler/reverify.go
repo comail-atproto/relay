@@ -4,6 +4,7 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"log"
 	"time"
 
@@ -79,7 +80,7 @@ func (s *Scheduler) RunOnce(ctx context.Context) error {
 
 	for i := range due {
 		att := &due[i]
-		if err := s.reconcileOne(ctx, att, now); err != nil {
+		if err := s.reconcileOne(ctx, att, now); err != nil && !errors.Is(err, store.ErrAttestationChanged) {
 			log.Printf("reconcile %s/%s: %v", loghash.ForLog(att.DID), att.Domain, err)
 		}
 	}
@@ -123,19 +124,21 @@ func (s *Scheduler) reconcileOne(ctx context.Context, att *store.Attestation, no
 		lastError = reason
 	}
 
-	// Observe rows that become verified after pending or failed checks.
-	// Successful rechecks of verified rows are excluded.
-	if s.metrics != nil && outcome == label.OutcomeVerified &&
-		att.Status != "verified" && !att.CreatedAt.IsZero() {
-		s.metrics.observeTimeToVerified(now.Sub(att.CreatedAt).Seconds())
-	}
-
 	next := nextCheckAt(now, outcome, newAttempt, s.driftCadence)
-	return s.store.UpdateVerificationState(ctx, att.DID, att.Domain, store.VerificationState{
+	if err := s.store.UpdateVerificationState(ctx, att, store.VerificationState{
 		Status:       status,
 		FailureKind:  failureKind,
 		LastError:    lastError,
 		AttemptCount: newAttempt,
 		NextCheckAt:  next,
-	})
+	}); err != nil {
+		return err
+	}
+
+	// Observe rows that become verified after pending or failed checks.
+	if s.metrics != nil && outcome == label.OutcomeVerified &&
+		att.Status != "verified" && !att.CreatedAt.IsZero() {
+		s.metrics.observeTimeToVerified(now.Sub(att.CreatedAt).Seconds())
+	}
+	return nil
 }

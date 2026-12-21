@@ -51,7 +51,9 @@ func buildAccountsSiteMux(deps publicDeps, catchAll http.Handler, healthHandler,
 
 	if deps.submissions != nil {
 		siteMux.HandleFunc("/v1/send", deps.submissions.HandleSendAPI)
+		siteMux.HandleFunc("/v1/complaints", deps.submissions.HandleComplaintsAPI)
 		siteMux.HandleFunc("/v1/events", deps.submissions.HandleEventsAPI)
+		siteMux.HandleFunc("/v1/messages/{messageID}", deps.submissions.HandleMessageStatusAPI)
 		siteMux.HandleFunc("/xrpc/email.atmos.sendMessage", deps.submissions.HandleXRPCSendMessage)
 	}
 	return siteMux

@@ -68,13 +68,13 @@ func operatorStorePermission(name string, readOnly bool) operator.Action {
 		return operator.ActionView
 	}
 	switch name {
-	case "UnblockSentinel", "AckSentinelAlert", "ReviewSentinelAlert", "AdminAddSuppression", "AdminRemoveSuppression", "ClearBounce",
+	case "UnpauseSendingDomain", "ReviewOspreyLabel", "UnblockSentinel", "AckSentinelAlert", "ReviewSentinelAlert", "AdminAddSuppression", "AdminRemoveSuppression", "ClearBounce",
 		"ClearDomainWarmingOverride", "ClearMemberWarmingOverride",
 		"DeleteWarmupSeed", "InsertWarmupSeed", "UpdateWarmupSeedActive",
 		"GrantProviderDeliveryProbe", "OpenProviderDeliveryHold",
 		"InsertMemberReviewNote", "RecordOperatorAction",
 		"SetDomainWarmingOverride", "SetMemberWarmingOverride",
-		"FireMemberWelcome", "NotifyStateChange", "SendWarmup", "SendOperatorBatch",
+		"FireMemberWelcome", "NotifyStateChange", "SendWarmup", "SendWarmupForDomain", "SendOperatorBatch",
 		"SetWarmupPaused", "FireTestPage":
 		return operator.ActionModerate
 	default:

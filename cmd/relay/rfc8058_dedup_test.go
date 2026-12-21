@@ -4,20 +4,9 @@ package main
 
 // RFC 8058 header deduplication regression tests.
 //
-// Bulk/broadcast mail currently always prepends Comail's per-recipient
-// List-Unsubscribe + List-Unsubscribe-Post headers, even when the sender
-// already supplied their own. That produces duplicate headers and pairs
-// Comail's token/marker with an unverified sender URL.
-//
-// The fix: if EITHER List-Unsubscribe OR List-Unsubscribe-Post already
-// exists in the message headers, preserve the sender's headers and inject
-// NEITHER Comail header. Suppression-list enforcement stays enabled for
-// bulk/broadcast regardless.
-//
-// These tests exercise the shared AcceptWithOutcomes pipeline (used by
-// SMTP DATA, HTTP /v1/send, and XRPC) to pin the dedup behavior.
-// Enqueued messages are inspected via the durable relay.Spool API
-// (LoadAll) rather than a production queue accessor.
+// The shared acceptance pipeline preserves the sender's unsubscribe headers
+// when either header is present. It injects a pair only for tagged mail without
+// sender headers, and always enforces bulk-recipient suppression.
 
 import (
 	"errors"
@@ -71,6 +60,27 @@ func (r *rfc8058TestRig) spooledEntries(t *testing.T) []*relay.QueueEntry {
 		t.Fatalf("spool.LoadAll: %v", err)
 	}
 	return entries
+}
+
+func (r *rfc8058TestRig) acceptMessage(t *testing.T, msg string) []byte {
+	t.Helper()
+	authMember := lookupAuthMember(t, r.sendAPITestRig)
+	outcomes, err := r.h.AcceptWithOutcomes(
+		t.Context(), authMember, "alice@"+r.domain,
+		[]string{"bob@example.test"}, []byte(msg))
+	if err != nil {
+		t.Fatalf("AcceptWithOutcomes: %v", err)
+	}
+	if len(outcomes) != 1 || outcomes[0].Err != nil {
+		t.Fatalf("expected 1 successful outcome, got %+v", outcomes)
+	}
+
+	entries := r.spooledEntries(t)
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 spooled entry, got %d", len(entries))
+	}
+
+	return entries[0].Data
 }
 
 // countHeaderOccurrences counts how many header lines in the raw message
@@ -128,13 +138,6 @@ func lookupAuthMember(t *testing.T, rig *sendAPITestRig) *relay.AuthMember {
 	}
 }
 
-// TestRFC8058Dedup_SenderHasBothHeaders_NoComailInjection verifies that
-// when a bulk message already has BOTH List-Unsubscribe and
-// List-Unsubscribe-Post headers from the sender, Comail does NOT inject
-// its own per-recipient headers. The sender's pair is preserved as-is.
-//
-// Pre-fix: Comail always injects, producing duplicate List-Unsubscribe
-// and List-Unsubscribe-Post headers.
 func TestRFC8058Dedup_SenderHasBothHeaders_NoComailInjection(t *testing.T) {
 	rig := newRFC8058TestRig(t)
 
@@ -149,23 +152,7 @@ func TestRFC8058Dedup_SenderHasBothHeaders_NoComailInjection(t *testing.T) {
 		"body",
 	}, "\r\n")
 
-	authMember := lookupAuthMember(t, rig.sendAPITestRig)
-	outcomes, err := rig.h.AcceptWithOutcomes(
-		t.Context(), authMember, "alice@"+rig.domain,
-		[]string{"bob@example.test"}, []byte(msg))
-	if err != nil {
-		t.Fatalf("AcceptWithOutcomes: %v", err)
-	}
-	if len(outcomes) != 1 || outcomes[0].Err != nil {
-		t.Fatalf("expected 1 successful outcome, got %+v", outcomes)
-	}
-
-	entries := rig.spooledEntries(t)
-	if len(entries) != 1 {
-		t.Fatalf("expected 1 spooled entry, got %d", len(entries))
-	}
-
-	data := entries[0].Data
+	data := rig.acceptMessage(t, msg)
 	luCount := countHeaderOccurrences(data, "List-Unsubscribe")
 	lupCount := countHeaderOccurrences(data, "List-Unsubscribe-Post")
 
@@ -180,10 +167,6 @@ func TestRFC8058Dedup_SenderHasBothHeaders_NoComailInjection(t *testing.T) {
 	}
 }
 
-// TestRFC8058Dedup_SenderHasOnlyListUnsubscribe_NoComailInjection
-// verifies that if EITHER header exists (here: only List-Unsubscribe,
-// no List-Unsubscribe-Post), Comail still injects NEITHER. The sender
-// owns the pair and is responsible for a valid RFC 8058 combination.
 func TestRFC8058Dedup_SenderHasOnlyListUnsubscribe_NoComailInjection(t *testing.T) {
 	rig := newRFC8058TestRig(t)
 
@@ -197,23 +180,7 @@ func TestRFC8058Dedup_SenderHasOnlyListUnsubscribe_NoComailInjection(t *testing.
 		"body",
 	}, "\r\n")
 
-	authMember := lookupAuthMember(t, rig.sendAPITestRig)
-	outcomes, err := rig.h.AcceptWithOutcomes(
-		t.Context(), authMember, "alice@"+rig.domain,
-		[]string{"bob@example.test"}, []byte(msg))
-	if err != nil {
-		t.Fatalf("AcceptWithOutcomes: %v", err)
-	}
-	if len(outcomes) != 1 || outcomes[0].Err != nil {
-		t.Fatalf("expected 1 successful outcome, got %+v", outcomes)
-	}
-
-	entries := rig.spooledEntries(t)
-	if len(entries) != 1 {
-		t.Fatalf("expected 1 spooled entry, got %d", len(entries))
-	}
-
-	data := entries[0].Data
+	data := rig.acceptMessage(t, msg)
 	luCount := countHeaderOccurrences(data, "List-Unsubscribe")
 	lupCount := countHeaderOccurrences(data, "List-Unsubscribe-Post")
 
@@ -225,9 +192,6 @@ func TestRFC8058Dedup_SenderHasOnlyListUnsubscribe_NoComailInjection(t *testing.
 	}
 }
 
-// TestRFC8058Dedup_SenderHasOnlyListUnsubscribePost_NoComailInjection
-// verifies the symmetric case: only List-Unsubscribe-Post exists (no
-// List-Unsubscribe). Comail still injects NEITHER header.
 func TestRFC8058Dedup_SenderHasOnlyListUnsubscribePost_NoComailInjection(t *testing.T) {
 	rig := newRFC8058TestRig(t)
 
@@ -241,23 +205,7 @@ func TestRFC8058Dedup_SenderHasOnlyListUnsubscribePost_NoComailInjection(t *test
 		"body",
 	}, "\r\n")
 
-	authMember := lookupAuthMember(t, rig.sendAPITestRig)
-	outcomes, err := rig.h.AcceptWithOutcomes(
-		t.Context(), authMember, "alice@"+rig.domain,
-		[]string{"bob@example.test"}, []byte(msg))
-	if err != nil {
-		t.Fatalf("AcceptWithOutcomes: %v", err)
-	}
-	if len(outcomes) != 1 || outcomes[0].Err != nil {
-		t.Fatalf("expected 1 successful outcome, got %+v", outcomes)
-	}
-
-	entries := rig.spooledEntries(t)
-	if len(entries) != 1 {
-		t.Fatalf("expected 1 spooled entry, got %d", len(entries))
-	}
-
-	data := entries[0].Data
+	data := rig.acceptMessage(t, msg)
 	luCount := countHeaderOccurrences(data, "List-Unsubscribe")
 	lupCount := countHeaderOccurrences(data, "List-Unsubscribe-Post")
 
@@ -269,9 +217,6 @@ func TestRFC8058Dedup_SenderHasOnlyListUnsubscribePost_NoComailInjection(t *test
 	}
 }
 
-// TestRFC8058Dedup_NoSenderHeaders_ComailInjects is the regression
-// guard: when neither header exists, Comail must still inject exactly
-// one per-recipient pair (current behavior preserved).
 func TestRFC8058Dedup_NoSenderHeaders_ComailInjects(t *testing.T) {
 	rig := newRFC8058TestRig(t)
 
@@ -284,23 +229,7 @@ func TestRFC8058Dedup_NoSenderHeaders_ComailInjects(t *testing.T) {
 		"body",
 	}, "\r\n")
 
-	authMember := lookupAuthMember(t, rig.sendAPITestRig)
-	outcomes, err := rig.h.AcceptWithOutcomes(
-		t.Context(), authMember, "alice@"+rig.domain,
-		[]string{"bob@example.test"}, []byte(msg))
-	if err != nil {
-		t.Fatalf("AcceptWithOutcomes: %v", err)
-	}
-	if len(outcomes) != 1 || outcomes[0].Err != nil {
-		t.Fatalf("expected 1 successful outcome, got %+v", outcomes)
-	}
-
-	entries := rig.spooledEntries(t)
-	if len(entries) != 1 {
-		t.Fatalf("expected 1 spooled entry, got %d", len(entries))
-	}
-
-	data := entries[0].Data
+	data := rig.acceptMessage(t, msg)
 	luCount := countHeaderOccurrences(data, "List-Unsubscribe")
 	lupCount := countHeaderOccurrences(data, "List-Unsubscribe-Post")
 
@@ -315,9 +244,6 @@ func TestRFC8058Dedup_NoSenderHeaders_ComailInjects(t *testing.T) {
 	}
 }
 
-// TestRFC8058Dedup_Untagged_NoComailInjection verifies that untagged
-// (no category) messages are byte-for-byte unchanged: no Comail
-// List-Unsubscribe injection regardless of sender headers.
 func TestRFC8058Dedup_Untagged_NoComailInjection(t *testing.T) {
 	rig := newRFC8058TestRig(t)
 
@@ -329,23 +255,7 @@ func TestRFC8058Dedup_Untagged_NoComailInjection(t *testing.T) {
 		"body",
 	}, "\r\n")
 
-	authMember := lookupAuthMember(t, rig.sendAPITestRig)
-	outcomes, err := rig.h.AcceptWithOutcomes(
-		t.Context(), authMember, "alice@"+rig.domain,
-		[]string{"bob@example.test"}, []byte(msg))
-	if err != nil {
-		t.Fatalf("AcceptWithOutcomes: %v", err)
-	}
-	if len(outcomes) != 1 || outcomes[0].Err != nil {
-		t.Fatalf("expected 1 successful outcome, got %+v", outcomes)
-	}
-
-	entries := rig.spooledEntries(t)
-	if len(entries) != 1 {
-		t.Fatalf("expected 1 spooled entry, got %d", len(entries))
-	}
-
-	data := entries[0].Data
+	data := rig.acceptMessage(t, msg)
 	luCount := countHeaderOccurrences(data, "List-Unsubscribe")
 	lupCount := countHeaderOccurrences(data, "List-Unsubscribe-Post")
 
@@ -394,9 +304,6 @@ func TestRFC8058Dedup_HTTPSendAPI_CustomHeaderSurvives(t *testing.T) {
 	}
 }
 
-// TestRFC8058Dedup_CaseInsensitiveHeaderName verifies that header name
-// matching is case-insensitive per RFC 5322: "LIST-UNSUBSCRIBE:" and
-// "list-unsubscribe-post:" are recognized as sender-provided headers.
 func TestRFC8058Dedup_CaseInsensitiveHeaderName(t *testing.T) {
 	rig := newRFC8058TestRig(t)
 
@@ -411,23 +318,7 @@ func TestRFC8058Dedup_CaseInsensitiveHeaderName(t *testing.T) {
 		"body",
 	}, "\r\n")
 
-	authMember := lookupAuthMember(t, rig.sendAPITestRig)
-	outcomes, err := rig.h.AcceptWithOutcomes(
-		t.Context(), authMember, "alice@"+rig.domain,
-		[]string{"bob@example.test"}, []byte(msg))
-	if err != nil {
-		t.Fatalf("AcceptWithOutcomes: %v", err)
-	}
-	if len(outcomes) != 1 || outcomes[0].Err != nil {
-		t.Fatalf("expected 1 successful outcome, got %+v", outcomes)
-	}
-
-	entries := rig.spooledEntries(t)
-	if len(entries) != 1 {
-		t.Fatalf("expected 1 spooled entry, got %d", len(entries))
-	}
-
-	data := entries[0].Data
+	data := rig.acceptMessage(t, msg)
 	luCount := countHeaderOccurrences(data, "List-Unsubscribe")
 	lupCount := countHeaderOccurrences(data, "List-Unsubscribe-Post")
 
@@ -439,9 +330,6 @@ func TestRFC8058Dedup_CaseInsensitiveHeaderName(t *testing.T) {
 	}
 }
 
-// TestRFC8058Dedup_LFOnlyLineEndings verifies that LF-only line endings
-// (valid in some SMTP pipelines) are recognized for header presence
-// detection.
 func TestRFC8058Dedup_LFOnlyLineEndings(t *testing.T) {
 	rig := newRFC8058TestRig(t)
 
@@ -456,23 +344,7 @@ func TestRFC8058Dedup_LFOnlyLineEndings(t *testing.T) {
 		"body",
 	}, "\n")
 
-	authMember := lookupAuthMember(t, rig.sendAPITestRig)
-	outcomes, err := rig.h.AcceptWithOutcomes(
-		t.Context(), authMember, "alice@"+rig.domain,
-		[]string{"bob@example.test"}, []byte(msg))
-	if err != nil {
-		t.Fatalf("AcceptWithOutcomes: %v", err)
-	}
-	if len(outcomes) != 1 || outcomes[0].Err != nil {
-		t.Fatalf("expected 1 successful outcome, got %+v", outcomes)
-	}
-
-	entries := rig.spooledEntries(t)
-	if len(entries) != 1 {
-		t.Fatalf("expected 1 spooled entry, got %d", len(entries))
-	}
-
-	data := entries[0].Data
+	data := rig.acceptMessage(t, msg)
 	luCount := countHeaderOccurrences(data, "List-Unsubscribe")
 	lupCount := countHeaderOccurrences(data, "List-Unsubscribe-Post")
 

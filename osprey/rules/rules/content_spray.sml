@@ -43,8 +43,9 @@ WhenRules(
 # Extreme content spray: same body to 50+ unique recipients in an hour.
 # No legitimate transactional pattern produces this; it's bulk mail. The
 # cooperative is not an ESP — list operators belong on dedicated infra
-# whose IP reputation is theirs alone. Hard reject + 3-day label so the
-# member sees a 550 immediately and the audit trail captures the event.
+# whose IP reputation is theirs alone. Relay enforces the 3-day label for
+# non-enterprise senders; enterprise accounts have a traffic-shape exception.
+# Relay enforces labels rather than the reject verdict.
 ExtremeContentSpray = Rule(
     when_all=[
         EventType == 'relay_attempt',

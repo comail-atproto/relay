@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -90,6 +91,10 @@ func (g *fakeProviderHoldGate) CheckProviderDeliveryHold(context.Context, string
 	return g.holdID, g.held, g.probe, g.reason, g.err
 }
 
+func (g *fakeProviderHoldGate) CheckProviderDeliveryHoldWithoutProbe(context.Context, string) (bool, error) {
+	return g.held || g.probe, g.err
+}
+
 func (g *fakeProviderHoldGate) RecordProviderDeliveryProbeResult(_ context.Context, _ int64, status string, _ int) error {
 	g.record = append(g.record, status)
 	return nil
@@ -145,6 +150,106 @@ func TestDeliverMessageProviderProbeConsumesAllowanceAndAttemptsSMTP(t *testing.
 	}
 	if len(gate.record) != 1 || gate.record[0] != result.Status {
 		t.Fatalf("probe results=%v, result status=%q", gate.record, result.Status)
+	}
+}
+
+func TestDeliverMessageProviderProbeUsesOnlyHeldProviderMXs(t *testing.T) {
+	const microsoftMX = "contoso.mail.protection.outlook.com"
+	for _, tc := range []struct {
+		status string
+		code   int
+		err    error
+	}{
+		{status: "sent", code: 250},
+		{status: "deferred", code: 451, err: errors.New("temporary Microsoft failure")},
+	} {
+		t.Run(tc.status, func(t *testing.T) {
+			gate := &fakeProviderHoldGate{holdID: 43, probe: true, reason: "s3150"}
+			var attempts []string
+			result := deliverMessageWithPolicy(t.Context(), &QueueEntry{To: NewRecipientFromEmail("person@contoso.example")},
+				func(context.Context, string) ([]*net.MX, error) {
+					return []*net.MX{
+						{Host: "preferred.other-provider.example.", Pref: 10},
+						{Host: microsoftMX + ".", Pref: 20},
+						{Host: "fallback.other-provider.example.", Pref: 30},
+					}, nil
+				}, gate, func(_ context.Context, host string) (int, string, error) {
+					attempts = append(attempts, host)
+					if host == microsoftMX {
+						return tc.code, "", tc.err
+					}
+					return 250, "", nil
+				},
+			)
+			if !slices.Equal(attempts, []string{microsoftMX}) {
+				t.Errorf("attempted MXs = %v, want only %s", attempts, microsoftMX)
+			}
+			if result.Status != tc.status || result.SMTPCode != tc.code || !slices.Equal(gate.record, []string{tc.status}) {
+				t.Errorf("result = %+v, recorded = %v, want %s %d from Microsoft", result, gate.record, tc.status, tc.code)
+			}
+		})
+	}
+}
+
+func TestQueueProviderProbeRejectionWaitsForAlternateMX(t *testing.T) {
+	for _, tc := range []struct {
+		status     string
+		diagnostic string
+	}{
+		{status: "bounced", diagnostic: "mailbox unavailable"},
+		{status: DeliveryStatusProviderBlocked, diagnostic: "550 5.7.1 network is on our block list (S3150)"},
+	} {
+		t.Run(tc.status, func(t *testing.T) {
+			testQueueProviderProbeRejectionWaitsForAlternateMX(t, tc.status, tc.diagnostic)
+		})
+	}
+}
+
+func testQueueProviderProbeRejectionWaitsForAlternateMX(t *testing.T, status, diagnostic string) {
+	t.Helper()
+	const preferredMX = "preferred.other-provider.example"
+	const microsoftMX = "contoso.mail.protection.outlook.com"
+	gate := &fakeProviderHoldGate{holdID: 43, probe: true, reason: "s3150"}
+	var attempts []string
+	var terminal DeliveryResult
+	q := NewQueue(func(result DeliveryResult) { terminal = result }, QueueConfig{
+		DeliverFunc: func(ctx context.Context, entry *QueueEntry, _ string) DeliveryResult {
+			return deliverMessageWithPolicy(ctx, entry, func(context.Context, string) ([]*net.MX, error) {
+				return []*net.MX{{Host: preferredMX + ".", Pref: 10}, {Host: microsoftMX + ".", Pref: 20}}, nil
+			}, gate, func(_ context.Context, host string) (int, string, error) {
+				attempts = append(attempts, host)
+				if host == microsoftMX {
+					return 550, "", errors.New(diagnostic)
+				}
+				return 250, "", nil
+			})
+		},
+	})
+	spool := NewSpool(t.TempDir())
+	q.SetSpool(spool)
+	ctx := t.Context()
+	if err := q.Enqueue(&QueueEntry{ID: 9, To: NewRecipientFromEmail("person@contoso.example")}); err != nil {
+		t.Fatal(err)
+	}
+	q.deliver(ctx, q.takeReady(time.Now(), ""))
+	entries, err := spool.LoadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !terminalIsZero(terminal) || len(entries) != 1 || entries[0].HeldProvider != "microsoft" {
+		t.Fatalf("terminal=%+v spool=%+v, want message held for retry", terminal, entries)
+	}
+	if !slices.Equal(attempts, []string{microsoftMX}) || !slices.Equal(gate.record, []string{status}) {
+		t.Fatalf("attempts=%v recorded=%v, want only the Microsoft %s rejection", attempts, gate.record, status)
+	}
+
+	gate.probe = false
+	if woke := q.WakeProvider("microsoft"); woke != 1 {
+		t.Fatalf("woke %d entries, want 1", woke)
+	}
+	q.deliver(ctx, q.takeReady(time.Now(), ""))
+	if terminal.Status != "sent" || !slices.Equal(attempts, []string{microsoftMX, preferredMX}) {
+		t.Fatalf("terminal=%+v attempts=%v, want delivery through preferred MX after release", terminal, attempts)
 	}
 }
 

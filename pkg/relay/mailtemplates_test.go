@@ -24,6 +24,15 @@ import (
 // document; override markers appear and default markers disappear only
 // for overridden files; defaults render without an override dir.
 // Runtime cost: negligible (in-process template execution).
+func mustExecHTML(t *testing.T, set *mailTemplates, name string, data any) string {
+	t.Helper()
+	out, err := set.execHTML(name, data)
+	if err != nil {
+		t.Fatalf("execHTML(%s): %v", name, err)
+	}
+	return out
+}
+
 func TestMailTemplates_EscapeHostileFieldsEverywhere(t *testing.T) {
 	set, err := loadMailTemplates("")
 	if err != nil {
@@ -34,25 +43,25 @@ func TestMailTemplates_EscapeHostileFieldsEverywhere(t *testing.T) {
 
 	htmls := map[string]func() string{
 		"signup_verification": func() string {
-			return set.renderSignupVerificationHTML(SignupVerificationData{VerifyURL: "https://relay.example/v?t=" + hostile})
+			return mustExecHTML(t, set, "body_signup_verification.html", SignupVerificationData{VerifyURL: "https://relay.example/v?t=" + hostile})
 		},
 		"email_verification": func() string {
-			return set.renderEmailVerificationHTML(EmailVerificationData{Domain: hostile, VerifyURL: "https://relay.example/v"})
+			return mustExecHTML(t, set, "body_email_verification.html", EmailVerificationData{Domain: hostile, VerifyURL: "https://relay.example/v"})
 		},
 		"member_welcome": func() string {
-			return set.renderMemberWelcomeHTML(MemberWelcomeData{Domain: hostile})
+			return mustExecHTML(t, set, "body_member_welcome.html", MemberWelcomeData{Domain: hostile})
 		},
 		"key_regenerated": func() string {
-			return set.renderKeyRegeneratedHTML(KeyRegeneratedData{Domain: hostile})
+			return mustExecHTML(t, set, "body_key_regenerated.html", KeyRegeneratedData{Domain: hostile})
 		},
 		"deletion_scheduled": func() string {
-			return set.renderDeletionScheduledHTML(DeletionScheduledData{Handle: hostile, DeletionDate: "2026-11-01", ReactivateURL: "https://relay.example/r", ExportURL: "https://relay.example/e"})
+			return mustExecHTML(t, set, "body_deletion_scheduled.html", DeletionScheduledData{Handle: hostile, DeletionDate: "2026-11-01", ReactivateURL: "https://relay.example/r", ExportURL: "https://relay.example/e"})
 		},
 		"deletion_reminder": func() string {
-			return set.renderDeletionReminderHTML(DeletionReminderData{Handle: hostile, DeletionDate: "2026-11-01", ReactivateURL: "https://relay.example/r", ExportURL: "https://relay.example/e"})
+			return mustExecHTML(t, set, "body_deletion_reminder.html", DeletionReminderData{Handle: hostile, DeletionDate: "2026-11-01", ReactivateURL: "https://relay.example/r", ExportURL: "https://relay.example/e"})
 		},
 		"deletion_executed": func() string {
-			return set.renderDeletionExecutedHTML(DeletionExecutedData{Handle: hostile, ExportURL: "https://relay.example/e", RetentionURL: "https://relay.example/p"})
+			return mustExecHTML(t, set, "body_deletion_executed.html", DeletionExecutedData{Handle: hostile, ExportURL: "https://relay.example/e", RetentionURL: "https://relay.example/p"})
 		},
 	}
 	for name, render := range htmls {
@@ -78,7 +87,7 @@ func TestMailTemplates_DefaultsKeepLockedCopy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadMailTemplates: %v", err)
 	}
-	welcome := set.renderMemberWelcomeHTML(MemberWelcomeData{Domain: "mail.example.com"})
+	welcome := mustExecHTML(t, set, "body_member_welcome.html", MemberWelcomeData{Domain: "mail.example.com"})
 	for _, want := range []string{`>comail</td>`, `https://comail.at/account`, `https://docs.comail.at/docs/send-api`, `https://comail.at/cammie-email.png`, `alt="Cammie"`, `>comail.at</a>`, `color:#012102;font-weight:700;font-family:`} {
 		if !strings.Contains(welcome, want) {
 			t.Errorf("default welcome missing locked string %q", want)
@@ -109,14 +118,14 @@ func TestMailTemplates_OverrideDirReplacesNamedFiles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadMailTemplates(override): %v", err)
 	}
-	welcome := set.renderMemberWelcomeHTML(MemberWelcomeData{Domain: "mail.example.com"})
+	welcome := mustExecHTML(t, set, "body_member_welcome.html", MemberWelcomeData{Domain: "mail.example.com"})
 	if !strings.Contains(welcome, `data-brand="CUSTOM-BLOCKS"`) {
 		t.Errorf("override blocks not used:\n%s", welcome)
 	}
 	if !strings.Contains(welcome, "CUSTOM-BODY mail.example.com") {
 		t.Errorf("override body not used:\n%s", welcome)
 	}
-	key := set.renderKeyRegeneratedHTML(KeyRegeneratedData{Domain: "mail.example.com"})
+	key := mustExecHTML(t, set, "body_key_regenerated.html", KeyRegeneratedData{Domain: "mail.example.com"})
 	if !strings.Contains(key, `data-brand="CUSTOM-BLOCKS"`) {
 		t.Errorf("override blocks must apply to non-overridden bodies too")
 	}
@@ -128,7 +137,7 @@ func TestMailTemplates_OverrideDirReplacesNamedFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(def.renderMemberWelcomeHTML(MemberWelcomeData{Domain: "x"}), "CUSTOM-BLOCKS") {
+	if strings.Contains(mustExecHTML(t, def, "body_member_welcome.html", MemberWelcomeData{Domain: "x"}), "CUSTOM-BLOCKS") {
 		t.Errorf("default loader must not read the override dir")
 	}
 }
@@ -243,7 +252,7 @@ func TestMailTemplates_BrandOverridesRejectUnsafeURLsAndCSS(t *testing.T) {
 		t.Fatalf("benign override rejected: %v", err)
 	}
 	set := &mailTemplates{html: defaultMailTemplates.html, texts: defaultMailTemplates.texts, brand: good}
-	doc := set.renderMemberWelcomeHTML(MemberWelcomeData{Domain: "acme.example"})
+	doc := mustExecHTML(t, set, "body_member_welcome.html", MemberWelcomeData{Domain: "acme.example"})
 	for _, want := range []string{
 		`href="https://mail.acme.example"`,
 		`background:#101820`,
@@ -262,9 +271,9 @@ func TestMailTemplates_PreheadersStayWithTheirBodies(t *testing.T) {
 		t.Fatal(err)
 	}
 	docs := []struct{ doc, want string }{
-		{set.renderMemberWelcomeHTML(MemberWelcomeData{Domain: "welcome.example"}), "Your domain welcome.example is approved and ready to send."},
-		{set.renderKeyRegeneratedHTML(KeyRegeneratedData{Domain: "key.example"}), "The API key for key.example was regenerated."},
-		{set.renderSignupVerificationHTML(SignupVerificationData{VerifyURL: "https://example.test/v"}), "Confirm your email to finish setting up your comail account."},
+		{mustExecHTML(t, set, "body_member_welcome.html", MemberWelcomeData{Domain: "welcome.example"}), "Your domain welcome.example is approved and ready to send."},
+		{mustExecHTML(t, set, "body_key_regenerated.html", KeyRegeneratedData{Domain: "key.example"}), "The API key for key.example was regenerated."},
+		{mustExecHTML(t, set, "body_signup_verification.html", SignupVerificationData{VerifyURL: "https://example.test/v"}), "Confirm your email to finish setting up your comail account."},
 	}
 	for _, d := range docs {
 		if !strings.Contains(d.doc, d.want) {
@@ -363,11 +372,11 @@ func TestMailTemplates_ActionURLsUseContextualEscaping(t *testing.T) {
 		t.Fatal(err)
 	}
 	docs := []string{
-		set.renderSignupVerificationHTML(SignupVerificationData{VerifyURL: unsafe}),
-		set.renderEmailVerificationHTML(EmailVerificationData{Domain: "example.test", VerifyURL: unsafe}),
-		set.renderDeletionScheduledHTML(DeletionScheduledData{Handle: "fixture", ReactivateURL: unsafe, ExportURL: unsafe}),
-		set.renderDeletionReminderHTML(DeletionReminderData{Handle: "fixture", ReactivateURL: unsafe, ExportURL: unsafe}),
-		set.renderDeletionExecutedHTML(DeletionExecutedData{Handle: "fixture", ExportURL: unsafe, RetentionURL: unsafe}),
+		mustExecHTML(t, set, "body_signup_verification.html", SignupVerificationData{VerifyURL: unsafe}),
+		mustExecHTML(t, set, "body_email_verification.html", EmailVerificationData{Domain: "example.test", VerifyURL: unsafe}),
+		mustExecHTML(t, set, "body_deletion_scheduled.html", DeletionScheduledData{Handle: "fixture", ReactivateURL: unsafe, ExportURL: unsafe}),
+		mustExecHTML(t, set, "body_deletion_reminder.html", DeletionReminderData{Handle: "fixture", ReactivateURL: unsafe, ExportURL: unsafe}),
+		mustExecHTML(t, set, "body_deletion_executed.html", DeletionExecutedData{Handle: "fixture", ExportURL: unsafe, RetentionURL: unsafe}),
 	}
 	for i, doc := range docs {
 		if strings.Contains(doc, unsafe) || !strings.Contains(doc, `href="#ZgotmplZ"`) {
@@ -395,7 +404,7 @@ func TestMailTemplates_DocsChildURL(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			doc := set.renderMemberWelcomeHTML(MemberWelcomeData{Domain: "example.test"})
+			doc := mustExecHTML(t, set, "body_member_welcome.html", MemberWelcomeData{Domain: "example.test"})
 			if !strings.Contains(doc, `href="`+tc.want+`"`) {
 				t.Errorf("missing child link %q", tc.want)
 			}

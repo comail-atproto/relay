@@ -32,6 +32,7 @@ type bootstrapper struct {
 	client     *http.Client
 	pdsClient  *http.Client
 	plcURL     string
+	fixture    *privateFixtureIdentity
 	adminToken string
 	onAtt      func(jetstream.ReceivedAttestation) error
 	// Check revocation before onAtt so the response reports skipped records.
@@ -77,16 +78,15 @@ func (b *bootstrapper) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 
-	pdsURL, err := resolvePDS(ctx, b.client, b.plcURL, did)
+	pdsURL, err := b.resolvePDS(ctx, did)
 	if err != nil {
 		log.Printf("bootstrap: resolve PDS for %s: %v", did, err)
 		http.Error(w, "failed to resolve PDS for DID", http.StatusBadGateway)
 		return
 	}
 
-	// Reject invalid URLs before fetching. pdsClient's dial guard checks the
-	// resolved address to block private, loopback, link-local, CGNAT, and cloud
-	// metadata destinations, including DNS rebinding.
+	// The public client also checks the resolved address. The private client
+	// can reach only its configured PDS through the fixture socket.
 	if err := validatePDSURL(pdsURL); err != nil {
 		log.Printf("bootstrap: rejected PDS URL for %s: %s → %v", did, pdsURL, err)
 		http.Error(w, "invalid PDS endpoint for DID", http.StatusBadGateway)
@@ -188,6 +188,13 @@ func validatePDSURL(raw string) error {
 		return fmt.Errorf("empty host")
 	}
 	return nil
+}
+
+func (b *bootstrapper) resolvePDS(ctx context.Context, did string) (string, error) {
+	if b.fixture != nil {
+		return b.fixture.resolvePDS(ctx, did)
+	}
+	return resolvePDS(ctx, b.client, b.plcURL, did)
 }
 
 // resolvePDS resolves a DID to its PDS endpoint via the PLC directory.

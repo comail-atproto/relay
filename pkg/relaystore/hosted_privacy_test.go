@@ -64,16 +64,20 @@ func TestHostedPrivacyFeedbackAndReaders(t *testing.T) {
 		t.Fatalf("domain counts=%d/%d, err=%v", total, bounced, err)
 	}
 	// Original-Rcpt-To alone cannot select one recipient from a fan-out.
-	if _, matched, _, err := s.ProcessFBLReport(ctx, did, messageID, recipient, "", "abuse"); err != nil || matched {
+	if _, matched, _, err := s.ProcessFBLReport(ctx, did, "comail.at", messageID, recipient, "", "abuse", ""); err != nil || matched {
 		t.Fatalf("untrusted recipient selected fan-out: matched=%v err=%v", matched, err)
 	}
 	h := sha256.Sum256([]byte(recipient))
 	hash := hex.EncodeToString(h[:8])
-	claimed, matched, changed, err := s.ProcessFBLReport(ctx, did, messageID, recipient, hash, "abuse")
+	claimed, matched, changed, err := s.ProcessFBLReport(ctx, did, "comail.at", messageID, recipient, hash, "abuse", "")
 	if err != nil || !claimed || !matched || !changed {
 		t.Fatalf("authenticated fan-out complaint: %v/%v/%v, %v", claimed, matched, changed, err)
 	}
-	claimed, matched, changed, err = s.ProcessFBLReport(ctx, did, messageID, "redacted@provider.test", hash, "abuse")
+	complaints, err := s.ListMemberComplaints(ctx, did, "comail.at", time.Time{}, 0, 3)
+	if err != nil || len(complaints) != 1 || complaints[0].MessageID == nil || *complaints[0].MessageID != ids[0] {
+		t.Fatalf("hosted complaints = %v, %v, want delivery %d selected by its VERP hash", complaints, err, ids[0])
+	}
+	claimed, matched, changed, err = s.ProcessFBLReport(ctx, did, "comail.at", messageID, "redacted@provider.test", hash, "abuse", "")
 	if err != nil || claimed || !matched || changed {
 		t.Fatalf("complaint replay: %v/%v/%v, %v", claimed, matched, changed, err)
 	}

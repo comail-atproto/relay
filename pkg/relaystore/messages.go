@@ -71,6 +71,37 @@ func (s *Store) GetMessage(ctx context.Context, id int64) (*Message, error) {
 	return scanMessage(row)
 }
 
+// MessageDelivery is the delivery state needed for a member API lookup.
+type MessageDelivery struct {
+	Domain      string
+	Status      string
+	SMTPCode    int
+	CreatedAt   time.Time
+	DeliveredAt time.Time
+}
+
+// GetMemberMessageDelivery filters by member before loading delivery metadata.
+// The caller must also authorize the sender domain.
+func (s *Store) GetMemberMessageDelivery(ctx context.Context, did string, id int64) (*MessageDelivery, error) {
+	var result MessageDelivery
+	var from, createdAt, deliveredAt string
+	err := s.db.QueryRowContext(ctx, `SELECT from_addr, status, smtp_code, created_at, delivered_at
+		FROM messages WHERE id = ? AND member_did = ?`, id, did).
+		Scan(&from, &result.Status, &result.SMTPCode, &createdAt, &deliveredAt)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read message delivery: %w", err)
+	}
+	if i := strings.LastIndexByte(from, '@'); i > 0 {
+		result.Domain = from[i+1:]
+	}
+	result.CreatedAt = parseTime(createdAt)
+	result.DeliveredAt = parseTime(deliveredAt)
+	return &result, nil
+}
+
 func (s *Store) GetMessageByMessageID(ctx context.Context, messageID string) (*Message, error) {
 	row := s.db.QueryRowContext(ctx,
 		`SELECT id, member_did, from_addr, to_addr, message_id, status, smtp_code, created_at, delivered_at, content_fingerprint, is_test, category
@@ -240,16 +271,134 @@ func scanMessage(sc scanner) (*Message, error) {
 	return &m, nil
 }
 
-// PurgeOldMessages deletes terminal (sent/bounced) messages created before the
-// given cutoff time. Messages still in flight (queued/deferred) are preserved
-// regardless of age to avoid losing undelivered mail.
+// DeleteRejectedMessage removes a message row that never entered the
+// delivery queue and releases its PDS accounting binding. A credit rejection
+// is a synchronous submission failure, not send history: keeping one failed
+// row per recipient would let unfunded retries grow the messages table
+// without consuming the refunded sending quota. Only queued rows are removed,
+// so a concurrent delivery update is never lost.
+func (s *Store) DeleteRejectedMessage(ctx context.Context, id int64) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	// The batch membership only guards startup cleanup for a row that
+	// never entered the delivery queue, so drop it with any rejection.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM credit_batch_messages WHERE message_row_id = ?`, id); err != nil {
+		return s.recordIfBusy("delete_rejected_message", err)
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE id = ? AND status = ?`, id, MsgQueued)
+	if err != nil {
+		return s.recordIfBusy("delete_rejected_message", err)
+	}
+	deleted, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if deleted == 0 {
+		// The row was already delivered or marked failed; still keep
+		// the batch-membership cleanup above.
+		return tx.Commit()
+	}
+	// A charged PDS recipient keeps its idempotency record, but it must not
+	// point at the removed row or a retry would treat the message as already
+	// persisted and fail closed.
+	if _, err := tx.ExecContext(ctx, `UPDATE pds_submission_accounting SET message_id = 0 WHERE message_id = ?`, id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// PurgeOldMessages deletes terminal (sent/bounced) messages created before
+// the given cutoff time. Failed rows are kept: messages has no failure
+// timestamp (delivered_at is cleared on failure), so a created_at cutoff
+// could delete a delayed message that failed just now, before delivery
+// handling reads the row for its member webhook. Pre-queue credit
+// rejections do not rely on this purge; DeleteRejectedMessage removes them
+// at submission time. Messages still in flight (queued/deferred) are also
+// preserved regardless of age. A purged-status row is kept while a fresh
+// application bounce report is pending (failed_at at or after the cutoff)
+// or its webhook delivery is queued: the report cascades with the
+// message, and the delivery worker cannot authorize a POST without it.
+// An unhandled report older than the cutoff does not pin the row: the
+// worker discards reports it can never queue, and an abandoned report
+// must not keep its message forever.
 func (s *Store) PurgeOldMessages(ctx context.Context, before time.Time) (int64, error) {
+	cutoff := formatTime(before)
 	res, err := s.db.ExecContext(ctx,
-		`DELETE FROM messages WHERE status IN (?, ?) AND created_at < ?`,
-		MsgSent, MsgBounced, formatTime(before),
+		`DELETE FROM messages WHERE status IN (?, ?) AND created_at < ?
+		  AND NOT EXISTS (
+			SELECT 1 FROM application_bounce_reports b
+			LEFT JOIN inbound_webhook_deliveries d ON d.id = b.delivery_id
+			WHERE b.message_row_id = messages.id
+			  AND ((b.failed_at != '' AND b.handled_at = '' AND b.failed_at >= ?) OR d.status = 'queued')
+		  )`,
+		MsgSent, MsgBounced, cutoff, cutoff,
 	)
 	if err != nil {
 		return 0, fmt.Errorf("purge old messages: %w", err)
+	}
+	// Settled credit_usage rows are financial history, not customer
+	// content. Keep them until the cached snapshot revision has
+	// incorporated them (a lower settled_seq may still be unaccounted for
+	// in the stored balance) and until no queued/deferred message of the
+	// batch still depends on an unpromoted .credit file. With no snapshot,
+	// nothing can still debit them, so the retention window alone applies.
+	if _, err := s.db.ExecContext(ctx, `
+		DELETE FROM credit_usage
+		WHERE settled_seq > 0 AND accepted_at < ?
+		  AND (NOT EXISTS (SELECT 1 FROM credit_budget_snapshot WHERE id = 1)
+		       OR settled_seq <= (SELECT revision FROM credit_budget_snapshot WHERE id = 1))
+		  AND NOT EXISTS (
+			SELECT 1 FROM credit_batch_messages cbm
+			JOIN messages m ON m.id = cbm.message_row_id
+			WHERE cbm.credit_message_id = credit_usage.message_id
+			  AND m.status IN (?, ?)
+		  )`, before.UnixNano(), MsgQueued, MsgDeferred); err != nil {
+		return 0, fmt.Errorf("purge settled credit usage: %w", err)
+	}
+	// Uncharged accepted batches have no credit_usage row, so the
+	// settlement purge never reaches their acceptance markers. Bound them
+	// with the same retention window, but keep a marker while one of its
+	// queued/deferred message rows survives: its .credit file may still be
+	// the only copy of that message.
+	if _, err := s.db.ExecContext(ctx, `
+		DELETE FROM credit_accepted_batches
+		WHERE accepted_at < ?
+		  AND NOT EXISTS (
+			SELECT 1 FROM credit_batch_messages cbm
+			JOIN messages m ON m.id = cbm.message_row_id
+			WHERE cbm.credit_message_id = credit_accepted_batches.message_id
+			  AND m.status IN (?, ?)
+		  )`, before.UnixNano(), MsgQueued, MsgDeferred); err != nil {
+		return 0, fmt.Errorf("purge accepted credit batches: %w", err)
+	}
+	// Drop memberships whose acceptance bookkeeping is gone: a charged batch
+	// is tracked by its credit_usage row, an uncharged one by its
+	// credit_accepted_batches marker. A batch that was promoted and
+	// delivered loses the marker only after the message ages out, so this
+	// follows both deletes above. A membership with no queued/deferred
+	// message left is also stale.
+	if _, err := s.db.ExecContext(ctx, `
+		DELETE FROM credit_batch_messages
+		WHERE accepted = 1
+		  AND (
+			(NOT EXISTS (
+				SELECT 1 FROM credit_accepted_batches cab
+				WHERE cab.message_id = credit_batch_messages.credit_message_id
+			  )
+			 AND NOT EXISTS (
+				SELECT 1 FROM credit_usage cu
+				WHERE cu.message_id = credit_batch_messages.credit_message_id
+			  ))
+			OR NOT EXISTS (
+				SELECT 1 FROM messages m
+				WHERE m.id = credit_batch_messages.message_row_id
+				  AND m.status IN (?, ?)
+			)
+		  )`, MsgQueued, MsgDeferred); err != nil {
+		return 0, fmt.Errorf("purge accepted credit batch messages: %w", err)
 	}
 	return res.RowsAffected()
 }

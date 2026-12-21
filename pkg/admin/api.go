@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -121,6 +122,8 @@ func clientIPFromRemoteAddr(remoteAddr string) string {
 
 // API handles admin endpoints for the relay.
 type API struct {
+	supportMu                sync.RWMutex
+	supportPolicies          map[string]relaystore.SupportPolicy
 	deliveryReview           *relay.Queue
 	consoleDomain            ConsoleDomainDependencies
 	buildersMembershipSecret []byte
@@ -347,6 +350,7 @@ func NewComplete(store *relaystore.Store, adminToken, domain string, lc *relay.L
 	a.mux.HandleFunc("/admin/migrate-dkim-encryption", a.handleMigrateDKIMEncryption)
 
 	a.mux.HandleFunc("/admin/dkim-check/", a.handleDKIMCheck)
+	a.mux.HandleFunc("/admin/domain-dkim-rotation/", a.handleOperatorDKIMRotation)
 
 	// Typed account operations used by Accounts over the private API.
 	// Accounts receives no direct database access. See account_api.go

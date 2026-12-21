@@ -69,6 +69,14 @@ type OspreyEnforcer struct {
 	// resurrect a permissive pre-mutation cache entry on restart.
 	snapshotMu sync.Mutex
 
+	// reviewingDIDs counts in-flight operator reviews per DID and
+	// reviewsInFlight counts all of them. Both are protected by mu. A snapshot
+	// must not checkpoint a DID under review and must keep the dirty marker
+	// while any review is in flight: label-api may commit the clear after the
+	// snapshot is written but before the POST reply is handled.
+	reviewingDIDs   map[string]int
+	reviewsInFlight int
+
 	flight singleflight.Group
 
 	// failClosedOnColdCache, when true (default), rejects sends with
@@ -104,6 +112,12 @@ type ColdCacheRecorder interface {
 var ErrOspreyColdCache = errors.New("osprey: cold cache and broker unreachable")
 
 type ospreyEntry struct {
+	details   map[string]OspreyLabelDetail
+	expiresAt time.Time
+	// labelExpires holds each finite policy label's own expiry (kept at full
+	// precision), so one label expiring during an outage drops only that
+	// label instead of discarding every remaining block.
+	labelExpires map[string]time.Time
 	// activeLabels captures which labels Osprey currently has in status=1
 	// (active) for the DID. Lookup is O(1) per label name. We store the
 	// set (not a bool per label) so adding a new label-aware policy
@@ -135,6 +149,7 @@ type ospreyEntry struct {
 // accept path. Each field is computed from one or more labels so the
 // mapping lives in one place and not sprinkled through the send code.
 type LabelPolicy struct {
+	LabelDetails map[string]OspreyLabelDetail
 	// Suspended is true if the relay should reject the session with 550.
 	// Set by the auto_suspended label (from rules like ExtremeVelocity or
 	// CriticalBounceRate).
@@ -146,6 +161,12 @@ type LabelPolicy struct {
 	// operator-approved enterprise sender can bypass only this traffic-shape
 	// guard, never a bounce- or compromise-driven auto_suspended label.
 	DomainSpraySuspended bool
+	// ContentSpraySuspended blocks repeated-content traffic, with the same
+	// enterprise exception as DomainSpraySuspended.
+	ContentSpraySuspended bool
+	// ComplaintReceived holds Inbox sending until an operator clears the
+	// label in Osprey. It does not block Builders submissions.
+	ComplaintReceived bool
 	// SkipWarming tells the relay to use the member's full configured
 	// hourly/daily limits regardless of member age. Set by highly_trusted.
 	SkipWarming bool
@@ -213,7 +234,7 @@ func comparePolicyMutationPosition(a, b PolicyMutationPosition) int {
 	return 0
 }
 
-// PolicyBlocksAccount applies the narrow enterprise domain-spray exception.
+// PolicyBlocksAccount applies the narrow enterprise traffic-shape exception.
 // Generic suspension remains unconditional; only the dedicated traffic-shape
 // guard may be bypassed by an operator-approved enterprise sender.
 func PolicyBlocksAccount(policy *LabelPolicy, accountClass string) bool {
@@ -223,7 +244,7 @@ func PolicyBlocksAccount(policy *LabelPolicy, accountClass string) bool {
 	if policy.Suspended {
 		return true
 	}
-	return policy.DomainSpraySuspended && accountClass != relaystore.AccountClassEnterprise
+	return (policy.DomainSpraySuspended || policy.ContentSpraySuspended) && accountClass != relaystore.AccountClassEnterprise
 }
 
 // defaultPolicy is the policy returned when a DID has no active Osprey
@@ -291,6 +312,9 @@ func (e *OspreyEnforcer) SetSnapshotPath(path string) {
 type snapshotEntry struct {
 	Labels        []string                          `json:"labels"`
 	FetchedAt     string                            `json:"fetched_at"`
+	ExpiresAt     string                            `json:"expires_at,omitempty"`
+	LabelExpires  map[string]string                 `json:"label_expires,omitempty"`
+	Details       map[string]OspreyLabelDetail      `json:"label_details,omitempty"`
 	MutationAsOf  map[string]string                 `json:"mutation_as_of,omitempty"`
 	MutationOrder map[string]PolicyMutationPosition `json:"mutation_order,omitempty"`
 }
@@ -314,7 +338,7 @@ func (e *OspreyEnforcer) snapshotLocked() error {
 	e.mu.RLock()
 	out := make(map[string]snapshotEntry, len(e.cache))
 	for did, entry := range e.cache {
-		if !entry.complete {
+		if !entry.complete || e.reviewingDIDs[did] > 0 {
 			continue
 		}
 		labels := make([]string, 0, len(entry.activeLabels))
@@ -328,11 +352,38 @@ func (e *OspreyEnforcer) snapshotLocked() error {
 			mutations[label] = position.ObservedAt.Format(time.RFC3339Nano)
 			orders[label] = position
 		}
+		expiresAt := ""
+		if !entry.expiresAt.IsZero() {
+			expiresAt = entry.expiresAt.UTC().Format(time.RFC3339Nano)
+		}
+		var details map[string]OspreyLabelDetail
+		if len(entry.details) > 0 {
+			details = make(map[string]OspreyLabelDetail, len(entry.details))
+			for name, detail := range entry.details {
+				if _, active := entry.activeLabels[name]; active {
+					// Persist lifecycle times only; operator evidence stays out of the snapshot file.
+					detail.Reason = ""
+					details[name] = detail
+				}
+			}
+		}
+		var labelExpires map[string]string
+		for name, end := range entry.labelExpires {
+			if _, active := entry.activeLabels[name]; !active || end.IsZero() {
+				continue
+			}
+			if labelExpires == nil {
+				labelExpires = make(map[string]string)
+			}
+			labelExpires[name] = end.UTC().Format(time.RFC3339Nano)
+		}
 		out[did] = snapshotEntry{
 			Labels: labels, FetchedAt: entry.fetchedAt.UTC().Format(time.RFC3339Nano),
+			ExpiresAt: expiresAt, LabelExpires: labelExpires, Details: details,
 			MutationAsOf: mutations, MutationOrder: orders,
 		}
 	}
+	reviewsInFlight := e.reviewsInFlight
 	e.mu.RUnlock()
 
 	data, err := json.MarshalIndent(out, "", "  ")
@@ -347,8 +398,12 @@ func (e *OspreyEnforcer) snapshotLocked() error {
 		os.Remove(tmp)
 		return fmt.Errorf("rename: %w", err)
 	}
-	if err := os.Remove(e.snapshotPath + ".dirty"); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("clear dirty marker: %w", err)
+	// Keep the marker while a review is in flight: its POST may commit after
+	// this snapshot is written, and a restart must not restore the entry.
+	if reviewsInFlight == 0 {
+		if err := os.Remove(e.snapshotPath + ".dirty"); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("clear dirty marker: %w", err)
+		}
 	}
 	return nil
 }
@@ -415,8 +470,63 @@ func (e *OspreyEnforcer) LoadSnapshot() (int, error) {
 			position.ObservedAt = position.ObservedAt.UTC()
 			mutations[label] = position
 		}
+		details := make(map[string]OspreyLabelDetail, len(se.Details))
+		for name, detail := range se.Details {
+			if _, active := set[name]; active {
+				details[name] = detail
+			}
+		}
+		// Prefer the full-precision per-label expiries. Older snapshots only
+		// recorded the earliest expiry plus second-precision details; derive
+		// per-label expiries from those details as a fallback.
+		labelExpires := make(map[string]time.Time)
+		for name, raw := range se.LabelExpires {
+			if _, active := set[name]; !active {
+				continue
+			}
+			if parsed, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+				labelExpires[name] = parsed.UTC()
+			}
+		}
+		fromMap := len(labelExpires) > 0
+		if !fromMap {
+			for name, detail := range details {
+				if !isPolicyLabel(name) || detail.ExpiresAt == "" {
+					continue
+				}
+				if parsed, err := time.Parse(time.RFC3339Nano, detail.ExpiresAt); err == nil {
+					labelExpires[name] = parsed.UTC()
+				}
+			}
+		}
+		var expiresAt time.Time
+		if fromMap {
+			for name, end := range labelExpires {
+				if isPolicyLabel(name) && (expiresAt.IsZero() || end.Before(expiresAt)) {
+					expiresAt = end
+				}
+			}
+		} else if se.ExpiresAt != "" {
+			// Older snapshots recorded the earliest expiry across every
+			// label. Only a policy label's expiry bounds the cached decision.
+			policy := false
+			for label := range set {
+				if isPolicyLabel(label) {
+					policy = true
+					break
+				}
+			}
+			if policy {
+				if parsed, err := time.Parse(time.RFC3339Nano, se.ExpiresAt); err == nil {
+					expiresAt = parsed.UTC()
+				}
+			}
+		}
+		if len(labelExpires) == 0 {
+			labelExpires = nil
+		}
 		e.cache[did] = &ospreyEntry{
-			activeLabels: set, fetchedAt: fetched,
+			activeLabels: set, fetchedAt: fetched, expiresAt: expiresAt, labelExpires: labelExpires, details: details,
 			mutationAsOf: mutations, complete: true, projectionKnown: true,
 		}
 		loaded++
@@ -432,7 +542,8 @@ type ospreyLabelsResponse struct {
 }
 
 type ospreyLabelState struct {
-	Status int `json:"status"` // 1 = active
+	Status  int             `json:"status"` // 1 = active
+	Reasons json.RawMessage `json:"reasons"`
 }
 
 // GetPolicy returns the effective sending policy for a DID derived from its
@@ -458,7 +569,7 @@ func (e *OspreyEnforcer) GetPolicy(ctx context.Context, did string) (*LabelPolic
 		// the SMTP layer can return 451 to the client.
 		return defaultPolicy(), err
 	}
-	return policyFromLabels(labels), nil
+	return e.policyWithEvidence(did, labels), nil
 }
 
 // GetPolicyAuthoritative returns the effective sending policy after querying
@@ -474,7 +585,22 @@ func (e *OspreyEnforcer) GetPolicyAuthoritative(ctx context.Context, did string)
 	if err != nil {
 		return defaultPolicy(), err
 	}
-	return policyFromLabels(labels), nil
+	return e.policyWithEvidence(did, labels), nil
+}
+
+// GetPolicyForHealth reads current labels independently of submission
+// lookups. A canceled health request cannot affect a send or its cache.
+func (e *OspreyEnforcer) GetPolicyForHealth(ctx context.Context, did string) (*LabelPolicy, error) {
+	if e == nil {
+		return defaultPolicy(), nil
+	}
+	labels, details, _, _, err := e.queryActiveLabels(ctx, did)
+	if err != nil {
+		return nil, err
+	}
+	policy := policyFromLabels(labels)
+	policy.LabelDetails = ownerSafeLabelDetails(labels, details)
+	return policy, nil
 }
 
 // CheckSuspended is a backward-compatible shim for the pre-GetPolicy API.
@@ -496,7 +622,7 @@ func (e *OspreyEnforcer) activeLabelsFor(ctx context.Context, did string, forceR
 	entry, ok := e.cache[did]
 	e.mu.RUnlock()
 
-	if !forceRefresh && ok && entry.complete && time.Since(entry.fetchedAt) < e.ttl {
+	if !forceRefresh && ok && entry.complete && time.Since(entry.fetchedAt) < e.ttl && (entry.expiresAt.IsZero() || time.Now().Before(entry.expiresAt)) {
 		return entry.activeLabels, true, nil
 	}
 
@@ -514,7 +640,7 @@ func (e *OspreyEnforcer) activeLabelsFor(ctx context.Context, did string, forceR
 			}
 			e.mu.RUnlock()
 
-			labels, err := e.queryActiveLabels(ctx, did)
+			labels, details, labelExpires, labelExpiresAt, err := e.queryActiveLabels(ctx, did)
 			if err != nil {
 				return sfResult{err: err}, nil
 			}
@@ -532,6 +658,7 @@ func (e *OspreyEnforcer) activeLabelsFor(ctx context.Context, did string, forceR
 				}
 			}
 			e.cache[did] = &ospreyEntry{
+				details: details, expiresAt: labelExpiresAt, labelExpires: labelExpires,
 				activeLabels:    labels,
 				fetchedAt:       time.Now(),
 				mutationAsOf:    mutationAsOf,
@@ -573,12 +700,23 @@ func (e *OspreyEnforcer) activeLabelsFor(ctx context.Context, did string, forceR
 		e.mu.RLock()
 		entry, ok = e.cache[did]
 		e.mu.RUnlock()
-		if ok && entry.complete && (e.maxStaleAge == 0 || time.Since(entry.fetchedAt) < e.maxStaleAge) {
-			log.Printf("osprey.enforce: did=%s serving stale cache (labels=%v age=%s)",
-				did, labelNames(entry.activeLabels), time.Since(entry.fetchedAt).Round(time.Second))
-			return entry.activeLabels, true, nil
-		}
+		// Drop only the labels whose own expiry has passed. An expired
+		// restrictive label with no remaining hard block falls through to the
+		// cold-cache decision; any other expiry (or a remaining block) still
+		// serves the filtered stale entry.
+		restrictiveExpired := false
 		if ok && entry.complete {
+			remaining, expired, hasBlock := staleRemainingLabels(entry, time.Now())
+			restrictiveExpired = expired
+			if (e.maxStaleAge == 0 || time.Since(entry.fetchedAt) < e.maxStaleAge) && (!expired || hasBlock) {
+				log.Printf("osprey.enforce: did=%s serving stale cache (labels=%v age=%s)",
+					did, labelNames(remaining), time.Since(entry.fetchedAt).Round(time.Second))
+				return remaining, true, nil
+			}
+		}
+		if restrictiveExpired {
+			log.Printf("osprey.enforce: did=%s cached restriction reached expiry while unreachable; action=fall_through_to_cold_cache", did)
+		} else if ok && entry.complete {
 			// Cache entry exists but is too stale to serve. Log so an
 			// operator graphing this can distinguish "no cache ever"
 			// from "cache went past max-stale-age".
@@ -716,6 +854,15 @@ func policyFromLabels(labels map[string]struct{}) *LabelPolicy {
 			p.SuspendReason = "recipient-domain-spray safety rule"
 		}
 	}
+	if _, ok := labels["content_spray_extreme"]; ok {
+		p.ContentSpraySuspended = true
+		if p.SuspendReason == "" {
+			p.SuspendReason = "same-content-spray safety rule"
+		}
+	}
+	if _, ok := labels["complaint_received"]; ok {
+		p.ComplaintReceived = true
+	}
 	if _, ok := labels["highly_trusted"]; ok {
 		p.SkipWarming = true
 	}
@@ -792,7 +939,16 @@ func (e *OspreyEnforcer) Reachable() bool {
 // queryActiveLabels fetches the full set of active (status=1) labels for a DID.
 // Returns an empty map (not nil) when the DID has no labels so downstream
 // cache consumers can distinguish "checked, none set" from "not checked yet".
-func (e *OspreyEnforcer) queryActiveLabels(ctx context.Context, did string) (map[string]struct{}, error) {
+func (e *OspreyEnforcer) queryActiveLabels(ctx context.Context, did string) (map[string]struct{}, map[string]OspreyLabelDetail, map[string]time.Time, time.Time, error) {
+	states, err := e.queryLabelStates(ctx, did)
+	if err != nil {
+		return nil, nil, nil, time.Time{}, err
+	}
+	labels, details, labelExpires, expiresAt := activeLabelDetails(states, time.Now())
+	return labels, details, labelExpires, expiresAt, nil
+}
+
+func (e *OspreyEnforcer) queryLabelStates(ctx context.Context, did string) (map[string]ospreyLabelState, error) {
 	u := e.apiURL + "/entities/labels?" + url.Values{
 		"entity_type": {"SenderDID"},
 		"entity_id":   {did},
@@ -810,7 +966,7 @@ func (e *OspreyEnforcer) queryActiveLabels(ctx context.Context, did string) (map
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusNotFound {
-		return map[string]struct{}{}, nil
+		return nil, nil
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("osprey returned status %d", resp.StatusCode)
@@ -824,11 +980,5 @@ func (e *OspreyEnforcer) queryActiveLabels(ctx context.Context, did string) (map
 		return nil, fmt.Errorf("malformed osprey response: %w", err)
 	}
 
-	out := make(map[string]struct{}, len(result.Labels))
-	for name, state := range result.Labels {
-		if state.Status == 1 {
-			out[name] = struct{}{}
-		}
-	}
-	return out, nil
+	return result.Labels, nil
 }

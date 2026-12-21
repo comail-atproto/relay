@@ -74,18 +74,14 @@ func (rv *reverifier) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	resp := reverifyResponse{DID: did}
 	for i := range atts {
 		att := &atts[i]
-		// Manual nudge: mark the row due now so the reconciler re-evaluates it
-		// on its next tick regardless of the inline attempt's outcome. The
-		// inline ProcessAttestation below gives the member immediate feedback.
-		if uerr := rv.store.UpdateVerificationState(ctx, att.DID, att.Domain, store.VerificationState{
-			Status:       "pending",
-			AttemptCount: att.AttemptCount,
-			// NextCheckAt zero → due now ('').
-		}); uerr != nil {
+		// Queue a retry while the inline DNS check runs. The current
+		// verification still applies until a check finishes.
+		if uerr := rv.store.MarkAttestationDue(ctx, att); uerr != nil {
 			log.Printf("reverify %s/%s: mark due: %v", did, att.Domain, uerr)
 			resp.Errors = append(resp.Errors, att.Domain+": "+uerr.Error())
 			continue
 		}
+		att.NextCheckAt = time.Time{}
 		if _, _, perr := rv.manager.ProcessAttestation(ctx, att); perr != nil {
 			log.Printf("reverify %s/%s: %v", did, att.Domain, perr)
 			resp.Errors = append(resp.Errors, att.Domain+": "+perr.Error())

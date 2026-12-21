@@ -44,6 +44,8 @@ type OperatorStore interface {
 	GetDMARCReport(ctx context.Context, id int64) (*relaystore.DMARCReportRow, error)
 	GetInboundMessage(ctx context.Context, id int64) (*relaystore.InboundMessage, error)
 	GetMemberMailState(ctx context.Context, did string) (*relaystore.MemberMailState, error)
+	// Optional: older authorities do not expose a list of paused sending domains.
+	ListPausedSendingDomains(ctx context.Context, after string) (relaystore.PausedSendingDomainsPage, error)
 	GetProviderDeliveryHold(ctx context.Context, id int64) (relaystore.ProviderDeliveryHold, error)
 	GrantProviderDeliveryProbe(ctx context.Context, id int64) (bool, error)
 	InsertMemberReviewNote(ctx context.Context, n *relaystore.MemberReviewNote) (int64, error)

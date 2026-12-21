@@ -5,6 +5,7 @@ package relay
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/mail"
@@ -250,7 +251,7 @@ func TestApplicationBounce_PurgedMessageCannotBecomeOrdinaryWebhook(t *testing.T
 				t.Fatal(err)
 			}
 			b := applicationReportFixture()
-			_, err = env.store.InsertMessageWithBounceRoute(t.Context(), &relaystore.Message{MemberDID: did, FromAddr: b.ReturnPath, ToAddr: b.Recipient, MessageID: b.MessageID, Status: relaystore.MsgSent, CreatedAt: now.Add(-90 * 24 * time.Hour)}, routeID)
+			messageRowID, err := env.store.InsertMessageWithBounceRoute(t.Context(), &relaystore.Message{MemberDID: did, FromAddr: b.ReturnPath, ToAddr: b.Recipient, MessageID: b.MessageID, Status: relaystore.MsgSent, CreatedAt: now.Add(-90 * 24 * time.Hour)}, routeID)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -272,8 +273,16 @@ func TestApplicationBounce_PurgedMessageCannotBecomeOrdinaryWebhook(t *testing.T
 				if err := relaystoretest.DeleteMember(t.Context(), env.store, did); err != nil {
 					t.Fatal(err)
 				}
-			} else if deleted, err := env.store.PurgeOldMessages(t.Context(), now.Add(-30*24*time.Hour)); err != nil || deleted != 1 {
-				t.Fatalf("purged messages=%d error=%v", deleted, err)
+			} else {
+				// A queued application delivery keeps its report now. Simulate
+				// the data loss the worker must still handle by dropping only
+				// the report and leaving the delivery queued.
+				if deleted, err := env.store.PurgeOldMessages(t.Context(), now.Add(-30*24*time.Hour)); err != nil || deleted != 0 {
+					t.Fatalf("purged messages=%d error=%v, want queued report preserved", deleted, err)
+				}
+				if _, err := env.store.SQLDB().ExecContext(t.Context(), `DELETE FROM application_bounce_reports WHERE message_row_id=?`, messageRowID); err != nil {
+					t.Fatal(err)
+				}
 			}
 			switch change {
 			case "feature-disabled":
@@ -314,5 +323,245 @@ func TestApplicationBounce_PurgedMessageCannotBecomeOrdinaryWebhook(t *testing.T
 				t.Fatalf("ordinary webhook requests=%d want 1", calls)
 			}
 		})
+	}
+}
+
+func setupApplicationBouncePreferenceWorker(t *testing.T) (*inboundWebhookWorkerTestEnv, string, int64, int64) {
+	t.Helper()
+	ctx := t.Context()
+	featureflags.Init(featureflags.Features{featureflags.ApplicationBouncePreferences: true})
+	t.Cleanup(func() { featureflags.Init(nil) })
+	zero := 0
+	featureflags.ApplyOverrides(featureflags.OverridesFromMap(map[string]featureflags.Override{
+		featureflags.ApplicationBounces: {Rollout: &zero},
+	}))
+	env := newInboundWebhookWorkerTestEnv(t)
+	const did = "did:plc:preference-worker"
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(relaystoretest.EnrollMember(ctx, env.store, &relaystore.Member{DID: did, Status: relaystore.StatusActive}, &relaystore.MemberDomain{
+		DID: did, Domain: "forum.test", DKIMSelector: "fixture", DKIMRSAPriv: []byte("fixture"), DKIMEdPriv: []byte("fixture"),
+	}))
+	endpoint, _, err := env.store.CreateInboundWebhookEndpoint(ctx, &relaystore.InboundWebhookEndpoint{
+		OwnerDID: did, URL: env.server.URL, PayloadMode: relaystore.InboundPayloadModeRaw,
+	})
+	check(err)
+	route, err := relaystoretest.CreateInboundRoute(ctx, env.store, &relaystore.InboundRoute{
+		OwnerDID: did, MatchDomain: "forum.test", MatchLocalpart: "*", WebhookEndpointID: endpoint,
+	})
+	check(err)
+	check(env.store.SetApplicationBouncePreference(ctx, did, true))
+	env.worker.relayDomain = "relay.test"
+	return env, did, endpoint, route
+}
+
+func recordFailedApplicationMessage(t *testing.T, store *relaystore.Store, did string, route int64, from, messageID string) {
+	t.Helper()
+	ctx := t.Context()
+	id, err := store.InsertMessageWithBounceRoute(ctx, &relaystore.Message{
+		MemberDID: did, FromAddr: from, ToAddr: applicationReportFixture().Recipient,
+		MessageID: messageID, CreatedAt: time.Now().UTC(), Status: relaystore.MsgQueued,
+	}, route)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpdateMessageStatusWithBounce(ctx, id, relaystore.MsgBounced, 550, "5.1.1", "recipient unavailable"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestApplicationBounce_WorkerDiscardsReportsFromEarlierOptIn(t *testing.T) {
+	ctx := t.Context()
+	env, did, endpoint, route := setupApplicationBouncePreferenceWorker(t)
+	worker := env.worker
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	from := applicationReportFixture().ReturnPath
+	recordFailedApplicationMessage(t, env.store, did, route, from, "<already-queued@forum.test>")
+	reports, err := env.store.PendingApplicationBounces(ctx, 50)
+	check(err)
+	if len(reports) != 1 {
+		t.Fatalf("expected a recorded failure before queueing, got %d", len(reports))
+	}
+	if reason, err := worker.applicationBounceRejection(ctx, reports[0]); reason != "" || err != nil {
+		t.Fatalf("new report rejected: %s, %v", reason, err)
+	}
+	worker.queueApplicationBounces(ctx)
+	rows, err := env.store.DueInboundWebhookDeliveries(ctx, time.Now().UTC().Add(time.Minute), 50)
+	check(err)
+	if len(rows) != 1 || !rows[0].ApplicationBounce {
+		t.Fatalf("setup failed to queue a report: %+v", rows)
+	}
+	recordFailedApplicationMessage(t, env.store, did, route, from, "<waiting-for-queue@forum.test>")
+
+	check(env.store.SetApplicationBouncePreference(ctx, did, false))
+	_, err = env.store.EnqueueInboundWebhookDelivery(ctx, &relaystore.InboundWebhookDelivery{
+		EndpointID: endpoint, Payload: []byte("ordinary inbound mail"),
+	})
+	check(err)
+	// Re-enable before the worker observes the disabled state.
+	check(env.store.SetApplicationBouncePreference(ctx, did, true))
+	worker.drainOnce(ctx)
+	if calls := atomic.LoadInt64(&env.calls); calls != 1 {
+		t.Fatalf("after re-enable HTTP requests=%d, want only ordinary inbound mail", calls)
+	}
+	recordFailedApplicationMessage(t, env.store, did, route, from, "<new-failure@forum.test>")
+	worker.drainOnce(ctx)
+	if calls := atomic.LoadInt64(&env.calls); calls != 2 {
+		t.Fatalf("new failure HTTP requests=%d, want one additional report", calls)
+	}
+}
+
+type applicationBounceRouteReader struct {
+	AccountReader
+	afterResolve func()
+}
+
+func (r applicationBounceRouteReader) ResolveInboundRoute(ctx context.Context, local, domain string) (relaystore.InboundRoute, bool, error) {
+	route, found, err := r.AccountReader.ResolveInboundRoute(ctx, local, domain)
+	r.afterResolve()
+	return route, found, err
+}
+
+func TestApplicationBounce_WorkerHonorsOptOutDuringRouteLookup(t *testing.T) {
+	ctx := t.Context()
+	env, did, _, route := setupApplicationBouncePreferenceWorker(t)
+	recordFailedApplicationMessage(t, env.store, did, route, applicationReportFixture().ReturnPath, "<pending@forum.test>")
+	env.worker.queueApplicationBounces(ctx)
+	deadline := time.Now().UTC().Add(time.Minute)
+	rows, err := env.store.DueInboundWebhookDeliveries(ctx, deadline, 50)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("queued reports=%d error=%v", len(rows), err)
+	}
+	optedOut := false
+	env.worker.accounts = applicationBounceRouteReader{AccountReader: env.store, afterResolve: func() {
+		if err := env.store.SetApplicationBouncePreference(ctx, did, false); err != nil {
+			t.Fatal(err)
+		}
+		optedOut = true
+	}}
+	if err := env.worker.handleOne(ctx, rows[0]); err != nil {
+		t.Fatal(err)
+	}
+	if calls := atomic.LoadInt64(&env.calls); !optedOut || calls != 0 {
+		t.Fatalf("opted out during lookup=%t, HTTP requests=%d, want completed opt-out and no request", optedOut, calls)
+	}
+	if rows, err := env.store.DueInboundWebhookDeliveries(ctx, deadline, 50); err != nil || len(rows) != 0 {
+		t.Fatalf("opted-out report still queued: %d %v", len(rows), err)
+	}
+}
+
+func TestApplicationBounce_WorkerAcceptsMixedCaseSenderDomain(t *testing.T) {
+	env, did, _, route := setupApplicationBouncePreferenceWorker(t)
+	from := strings.ReplaceAll(applicationReportFixture().ReturnPath, "@forum.test", "@FORUM.TEST")
+	recordFailedApplicationMessage(t, env.store, did, route, from, "<mixed-case@forum.test>")
+	env.worker.drainOnce(t.Context())
+	if calls := atomic.LoadInt64(&env.calls); calls != 1 {
+		t.Fatalf("mixed-case sender domain produced %d HTTP requests, want 1", calls)
+	}
+}
+
+// Regression: oversized application bounce reports must be discarded
+// instead of filling the worker's oldest-first 50-report window
+// forever. A valid report behind 50 oversized reports must reach the
+// queue, and discarding must let retention purge the oversized
+// messages.
+func TestApplicationBounce_WorkerDiscardsOversizedReportsBeforeValidReport(t *testing.T) {
+	ctx := t.Context()
+	env, did, _, route := setupApplicationBouncePreferenceWorker(t)
+	worker := env.worker
+	now := time.Now().UTC()
+	oldCreated := now.Add(-90 * 24 * time.Hour)
+	from := applicationReportFixture().ReturnPath
+	recipient := applicationReportFixture().Recipient
+	insertOld := func(messageID string, failedAt time.Time) int64 {
+		id, err := env.store.InsertMessageWithBounceRoute(ctx, &relaystore.Message{
+			MemberDID: did, FromAddr: from, ToAddr: recipient,
+			MessageID: messageID, CreatedAt: oldCreated, Status: relaystore.MsgQueued,
+		}, route)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := env.store.UpdateMessageStatusWithBounce(ctx, id, relaystore.MsgBounced, 550, "5.1.1", "recipient unavailable"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := env.store.SQLDB().ExecContext(ctx, `UPDATE application_bounce_reports SET failed_at = ? WHERE message_row_id = ?`, failedAt.UTC().Format(time.RFC3339), id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	var oversizedIDs []int64
+	for i := range 50 {
+		oversizedIDs = append(oversizedIDs, insertOld(fmt.Sprintf("<oversized-%d@forum.test>", i), oldCreated.Add(time.Duration(i)*time.Second)))
+	}
+	validID := insertOld("<valid-after-oversized@forum.test>", oldCreated.Add(50*time.Second))
+
+	pending, err := env.store.PendingApplicationBounces(ctx, 50)
+	if err != nil || len(pending) != 50 {
+		t.Fatalf("pending reports = %d, %v; want the 50 oversized reports first", len(pending), err)
+	}
+	for i, report := range pending {
+		if report.MessageRowID != oversizedIDs[i] {
+			t.Fatalf("pending[%d] is message %d, want oversized %d (oldest-first order)", i, report.MessageRowID, oversizedIDs[i])
+		}
+	}
+
+	// Build reports against a long relay domain so each built
+	// payload is over the enqueue size cap without storing a
+	// 10 MiB field in every row.
+	hugeDomain := strings.TrimSuffix(strings.Repeat("a.", relaystore.MaxInboundWebhookPayloadBytes/6+1024), ".")
+	worker.relayDomain = hugeDomain
+	payload, err := BuildApplicationBounce(pending[0], worker.relayDomain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(payload) <= relaystore.MaxInboundWebhookPayloadBytes {
+		t.Fatalf("built payload = %d bytes, want over %d-byte cap", len(payload), relaystore.MaxInboundWebhookPayloadBytes)
+	}
+
+	worker.queueApplicationBounces(ctx)
+	pending, err = env.store.PendingApplicationBounces(ctx, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 1 || pending[0].MessageRowID != validID {
+		t.Fatalf("after first pass pending = %d reports, want only the valid report (oversized reports must be discarded)", len(pending))
+	}
+	if rows, err := env.store.DueInboundWebhookDeliveries(ctx, now.Add(time.Minute), 50); err != nil || len(rows) != 0 {
+		t.Fatalf("deliveries after first pass = %d, %v; want none queued yet", len(rows), err)
+	}
+
+	worker.relayDomain = "relay.test"
+	worker.queueApplicationBounces(ctx)
+	rows, err := env.store.DueInboundWebhookDeliveries(ctx, now.Add(time.Minute), 50)
+	if err != nil || len(rows) != 1 || !rows[0].ApplicationBounce {
+		t.Fatalf("queued deliveries = %+v, %v; want the valid application bounce", rows, err)
+	}
+	if report, err := env.store.ApplicationBounceForDelivery(ctx, rows[0].ID); err != nil || report == nil || report.MessageRowID != validID {
+		t.Fatalf("queued delivery report = %+v, %v; want valid message %d", report, err, validID)
+	}
+
+	// Discarding the oversized reports lets retention purge their
+	// old messages. The valid message stays: its delivery is queued.
+	deleted, err := env.store.PurgeOldMessages(ctx, now.Add(-30*24*time.Hour))
+	if err != nil || deleted != 50 {
+		t.Fatalf("purged messages = %d, %v; want the 50 discarded oversized messages", deleted, err)
+	}
+	for _, id := range oversizedIDs {
+		msg, err := env.store.GetMessage(ctx, id)
+		if err != nil || msg != nil {
+			t.Fatalf("oversized message %d remains after purge: %+v, %v", id, msg, err)
+		}
+	}
+	if msg, err := env.store.GetMessage(ctx, validID); err != nil || msg == nil {
+		t.Fatalf("valid message was purged with its queued delivery: %+v, %v", msg, err)
 	}
 }

@@ -15,9 +15,13 @@ import (
 
 type mockDNS struct {
 	result dns.Result
+	before func()
 }
 
 func (m *mockDNS) Verify(ctx context.Context, domain string, selectors []string) dns.Result {
+	if m.before != nil {
+		m.before()
+	}
 	return m.result
 }
 
@@ -57,6 +61,45 @@ func newSigner(t *testing.T) *label.Signer {
 		t.Fatal(err)
 	}
 	return signer
+}
+
+func TestReverifyLeavesReplacementDue(t *testing.T) {
+	ctx := t.Context()
+	s, err := store.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	old := store.Attestation{
+		DID: "did:plc:aaaaaaaaaaaaaaaaarhe6zhf", Domain: "example.com", RKey: "example.com",
+		DKIMSelectors: []string{"oldr", "olde"},
+	}
+	if err := s.UpsertAttestation(ctx, &old); err != nil {
+		t.Fatal(err)
+	}
+	check := passDNS()
+	mgr := label.NewManager(newSigner(t), s, check, passDomain())
+	check.before = func() {
+		if err := mgr.RevokeDomain(ctx, old.DID, old.Domain, "old"); err != nil {
+			t.Fatal(err)
+		}
+		replacement := old
+		replacement.DKIMSelectors = []string{"newr", "newe"}
+		if err := s.UpsertAttestation(ctx, &replacement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := New(mgr, s, time.Hour).RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.GetAttestation(ctx, old.DID, old.Domain)
+	if err != nil || got == nil || got.Verified || got.Status != "pending" || !got.NextCheckAt.IsZero() {
+		t.Fatalf("replacement must be pending and due: %+v, %v", got, err)
+	}
+	labels, err := s.GetActiveLabelsForDID(ctx, old.DID)
+	if err != nil || len(labels) != 0 {
+		t.Fatalf("stale verification issued labels: %+v, %v", labels, err)
+	}
 }
 
 func TestReverifyMaintainsLabels(t *testing.T) {
@@ -192,7 +235,7 @@ func TestReconcileOnlyProcessesDueRows(t *testing.T) {
 	if err := s.UpsertAttestation(ctx, notdue); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.UpdateVerificationState(ctx, notdue.DID, notdue.Domain, store.VerificationState{
+	if err := s.UpdateVerificationState(ctx, notdue, store.VerificationState{
 		Status: "verified", NextCheckAt: now.Add(time.Hour),
 	}); err != nil {
 		t.Fatal(err)
@@ -284,7 +327,7 @@ func TestReconcileVerifiedSetsDriftCadenceAndResetsAttempt(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Seed a prior failed attempt count to prove it resets on success.
-	if err := s.UpdateVerificationState(ctx, att.DID, att.Domain, store.VerificationState{
+	if err := s.UpdateVerificationState(ctx, att, store.VerificationState{
 		Status: "failed", FailureKind: "transient", AttemptCount: 4, // due now ('')
 	}); err != nil {
 		t.Fatal(err)
@@ -330,7 +373,7 @@ func TestReconcileRestartSafetyUsesStoredState(t *testing.T) {
 	if err := s.UpsertAttestation(ctx, att); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.UpdateVerificationState(ctx, att.DID, att.Domain, store.VerificationState{
+	if err := s.UpdateVerificationState(ctx, att, store.VerificationState{
 		Status: "failed", FailureKind: "action_required", AttemptCount: 1, NextCheckAt: now.Add(30 * time.Minute),
 	}); err != nil {
 		t.Fatal(err)

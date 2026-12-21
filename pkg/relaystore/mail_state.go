@@ -16,6 +16,10 @@ type MemberMailState struct {
 }
 
 type DomainMailState struct {
+	Ready           bool      `json:"-"`
+	PauseRecorded   bool      `json:"-"`
+	PausedAt        time.Time `json:"-"`
+	PauseReason     string    `json:"-"`
 	LastUsedAt      time.Time
 	WarmingPhase    string
 	WarmStartAt     time.Time
@@ -76,15 +80,15 @@ func readOwnedDomainMailState(ctx context.Context, accounts, relay sqlReader, di
 	if len(names) == 0 {
 		return domains, nil
 	}
-	mail, err := queryDomainMailState(ctx, relay, "ids.value, "+domainMailColumns, did, names, ownershipIDs)
+	mail, err := queryDomainMailState(ctx, relay, "ids.value, "+domainMailColumns+`, ds.domain IS NOT NULL, COALESCE(ds.paused_at, ''), COALESCE(ds.pause_reason, '')`, did, names, ownershipIDs)
 	if err != nil {
 		return nil, err
 	}
 	defer mail.Close()
 	for mail.Next() {
 		var domain DomainMailState
-		var name, lastUsedAt, warmStartAt string
-		if err := mail.Scan(&name, &lastUsedAt, &domain.WarmingPhase, &warmStartAt, &domain.WarmingOverride); err != nil {
+		var name, lastUsedAt, warmStartAt, pausedAt string
+		if err := mail.Scan(&name, &lastUsedAt, &domain.WarmingPhase, &warmStartAt, &domain.WarmingOverride, &domain.Ready, &pausedAt, &domain.PauseReason); err != nil {
 			return nil, err
 		}
 		if domain.LastUsedAt, err = parseOptionalMailTime(lastUsedAt); err != nil {
@@ -93,6 +97,8 @@ func readOwnedDomainMailState(ctx context.Context, accounts, relay sqlReader, di
 		if domain.WarmStartAt, err = parseOptionalMailTime(warmStartAt); err != nil {
 			return nil, fmt.Errorf("read domain warming start: %w", err)
 		}
+		domain.PauseRecorded = pausedAt != ""
+		domain.PausedAt = parseTime(pausedAt)
 		domains[name] = domain
 	}
 	return domains, mail.Err()
@@ -103,6 +109,32 @@ func parseOptionalMailTime(stamp string) (time.Time, error) {
 		return time.Time{}, nil
 	}
 	return time.Parse(time.RFC3339, stamp)
+}
+
+func (s *Store) migrateSendingSafetyAges() error {
+	ctx := context.Background()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, field := range []struct{ table, column, definition string }{
+		{"member_mail_state", "account_status", "TEXT NOT NULL DEFAULT ''"},
+		{"member_mail_state", "account_status_changed_at", "TEXT NOT NULL DEFAULT ''"},
+		{"member_mail_state", "account_status_checked_effect_id", "INTEGER NOT NULL DEFAULT 0"},
+		{"member_mail_holds", "started_at", "TEXT NOT NULL DEFAULT ''"},
+	} {
+		exists, err := columnExists(ctx, tx, field.table, field.column)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			if _, err := tx.ExecContext(ctx, "ALTER TABLE "+field.table+" ADD COLUMN "+field.column+" "+field.definition); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *Store) execMailForMember(ctx context.Context, did, query string, args ...any) (sql.Result, error) {
@@ -161,7 +193,16 @@ CREATE TABLE IF NOT EXISTS domain_mail_state (
 	api_key_last_used_at TEXT NOT NULL DEFAULT '',
 	ownership_id TEXT NOT NULL DEFAULT '',
 	selector TEXT NOT NULL DEFAULT '',
-	inbox_claim_id TEXT NOT NULL DEFAULT ''
+	inbox_claim_id TEXT NOT NULL DEFAULT '',
+	pending_selector TEXT NOT NULL DEFAULT '',
+	pending_dkim_rsa_privkey BLOB NOT NULL DEFAULT x'',
+	pending_dkim_ed_privkey BLOB NOT NULL DEFAULT x'',
+	previous_selector TEXT NOT NULL DEFAULT '',
+	previous_dkim_rsa_privkey BLOB NOT NULL DEFAULT x'',
+	previous_dkim_ed_privkey BLOB NOT NULL DEFAULT x'',
+	dkim_rotation_state TEXT NOT NULL DEFAULT '',
+	dkim_rotation_started_at TEXT NOT NULL DEFAULT '',
+	dkim_rotation_activated_at TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_domain_mail_state_member ON domain_mail_state(member_did);
 CREATE TABLE IF NOT EXISTS api_key_mail_state (
@@ -183,6 +224,7 @@ const memberMailStateJoin = ` LEFT JOIN member_mail_state ms ON ms.member_did = 
 
 var memberMailPurgeTables = append([]memberChild{
 	{"member_mail_holds", "member_did"},
+	{"application_bounce_preferences", "member_did"},
 	{"member_mail_state", "member_did"},
 	{"domain_mail_state", "member_did"},
 	{"api_key_mail_state", "member_did"},

@@ -353,7 +353,7 @@ func checkPDSDeliveryWithoutSpooling(t *testing.T, domain, actor string) {
 		if err != nil || until.IsZero() {
 			t.Fatalf("hosted bounce did not cool down recipient: %v", err)
 		}
-		claimed, matched, changed, err := store.ProcessFBLReport(t.Context(), actor, messageID, "bob@example.test", "", "abuse")
+		claimed, matched, changed, err := store.ProcessFBLReport(t.Context(), actor, domain, messageID, "bob@example.test", "", "abuse", "")
 		if err != nil || !claimed || !matched || !changed {
 			t.Fatalf("hosted complaint: claimed=%v matched=%v changed=%v err=%v", claimed, matched, changed, err)
 		}

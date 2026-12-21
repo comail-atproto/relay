@@ -41,6 +41,30 @@ func (c *OperatorRuntimeClient) ReviewSentinelAlert(ctx context.Context, did str
 	err := c.wire.callValues(ctx, "ReviewSentinelAlert", []any{did, alertID, reason, actor}, &result0)
 	return result0, err
 }
+func (c *OperatorRuntimeClient) ListSupportPolicies(ctx context.Context) ([]SupportPolicy, error) {
+	var result0 []SupportPolicy
+	err := c.wire.callValues(ctx, "ListSupportPolicies", []any{}, &result0)
+	return result0, err
+}
+func (c *OperatorRuntimeClient) AssignSupportTier(ctx context.Context, did string, tier string, reason string, actor string) error {
+	err := c.wire.callValues(ctx, "AssignSupportTier", []any{did, tier, reason, actor})
+	return err
+}
+func (c *OperatorRuntimeClient) GetSenderSupport(ctx context.Context, did string) (MemberSupport, error) {
+	var result0 MemberSupport
+	err := c.wire.callValues(ctx, "GetSenderSupport", []any{did}, &result0)
+	return result0, err
+}
+func (c *OperatorRuntimeClient) GetOspreyReview(ctx context.Context, did string) (OspreyReviewSnapshot, error) {
+	var result0 OspreyReviewSnapshot
+	err := c.wire.callValues(ctx, "GetOspreyReview", []any{did}, &result0)
+	return result0, err
+}
+func (c *OperatorRuntimeClient) ReviewOspreyLabel(ctx context.Context, did string, label string, revision string, reason string, actor string) (bool, error) {
+	var result0 bool
+	err := c.wire.callValues(ctx, "ReviewOspreyLabel", []any{did, label, revision, reason, actor}, &result0)
+	return result0, err
+}
 func (c *OperatorRuntimeClient) GetFlagDefinitions(ctx context.Context) ([]FlagDefinition, error) {
 	var result0 []FlagDefinition
 	err := c.wire.callValues(ctx, "GetFlagDefinitions", []any{}, &result0)
@@ -106,6 +130,35 @@ func (c *OperatorRuntimeClient) SetWarmupPaused(ctx context.Context, paused bool
 func (c *OperatorRuntimeClient) FireTestPage(ctx context.Context) (string, error) {
 	var result0 string
 	err := c.wire.callValues(ctx, "FireTestPage", []any{}, &result0)
+	return result0, err
+}
+func (c *OperatorRuntimeClient) GetInboxSendingPause(ctx context.Context, did string) (InboxSendingPause, error) {
+	var result0 InboxSendingPause
+	err := c.wire.callValues(ctx, "GetInboxSendingPause", []any{did}, &result0)
+	return result0, err
+}
+func (c *OperatorRuntimeClient) SetInboxSendingPause(ctx context.Context, did string, paused bool, reason string, actor string) (InboxSendingPause, error) {
+	var result0 InboxSendingPause
+	err := c.wire.callValues(ctx, "SetInboxSendingPause", []any{did, paused, reason, actor}, &result0)
+	return result0, err
+}
+func (c *OperatorRuntimeClient) GetMemberSendingHealth(ctx context.Context, did string) (*MemberSendingHealth, error) {
+	var result0 *MemberSendingHealth
+	err := c.wire.callValues(ctx, "GetMemberSendingHealth", []any{did}, &result0)
+	return result0, err
+}
+func (c *OperatorRuntimeClient) UnpauseSendingDomain(ctx context.Context, did string, domain string, pausedAt time.Time, previousReason string, reason string, actor string) error {
+	err := c.wire.callValues(ctx, "UnpauseSendingDomain", []any{did, domain, pausedAt, previousReason, reason, actor})
+	return err
+}
+func (c *OperatorRuntimeClient) ListMemberWarmupDomains(ctx context.Context, did string) ([]string, error) {
+	var result0 []string
+	err := c.wire.callValues(ctx, "ListMemberWarmupDomains", []any{did}, &result0)
+	return result0, err
+}
+func (c *OperatorRuntimeClient) SendWarmupForDomain(ctx context.Context, did string, domain string) (*WarmupResult, error) {
+	var result0 *WarmupResult
+	err := c.wire.callValues(ctx, "SendWarmupForDomain", []any{did, domain}, &result0)
 	return result0, err
 }
 func (c *OperatorRuntimeClient) CheckCompatibility(ctx context.Context) error {

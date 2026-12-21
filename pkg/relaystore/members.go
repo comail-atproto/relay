@@ -422,7 +422,11 @@ var memberPreserveFKTables = map[string]string{}
 var memberPurgeTables = append([]memberChild{
 	{"messages", "member_did"},
 	{"feedback_events", "member_did"},
+	// Support tiers sit in the Relay database while members sit in the
+	// Accounts database, so cleanup cannot rely on a foreign key cascade.
+	{"member_support_tiers", "member_did"},
 	{"pds_submission_accounting", "member_did"},
+	{"pds_local_delivery_targets", "member_did"},
 	{"rate_counters", "member_did"},
 	{"bypass_dids", "did"},
 	{"inbound_messages", "member_did"},
@@ -444,6 +448,15 @@ func deleteMemberMailRows(ctx context.Context, tx *sql.Tx, did string, domains [
 		if _, err := tx.ExecContext(ctx, "DELETE FROM "+d.table+" WHERE "+d.col+" = ?", did); err != nil {
 			return fmt.Errorf("delete from %s: %w", d.table, err)
 		}
+	}
+	// Settled charges are safe to erase with the member. Pending rows stay:
+	// the settlement worker still needs the record of what Accounts may
+	// debit, and it drops them once acknowledged.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM credit_usage WHERE payer_did = ? AND settled_seq > 0`, did); err != nil {
+		return fmt.Errorf("delete settled credit_usage: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM credit_budget_accounts WHERE did = ?`, did); err != nil {
+		return fmt.Errorf("delete credit_budget_accounts: %w", err)
 	}
 	return deleteInboxDeliverySender(ctx, tx, did)
 }

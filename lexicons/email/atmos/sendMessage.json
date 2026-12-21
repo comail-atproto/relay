@@ -93,7 +93,8 @@
         { "name": "QUEUE_FULL", "description": "The delivery queue is at capacity; retry later (pass-through from the send pipeline)." },
         { "name": "LABEL_DENIED", "description": "The granting member lacks the required cooperative labels (pass-through from the send pipeline)." },
         { "name": "SUSPENDED", "description": "The granting member was suspended by the safety system at send time (pass-through from the send pipeline)." },
-        { "name": "TEMPORARILY_UNAVAILABLE", "description": "A safety dependency is unreachable; retry later (pass-through from the send pipeline)." }
+        { "name": "INSUFFICIENT_CREDITS", "description": "The granting member has no sending credits left for this message (pass-through from the send pipeline; HTTP 402)." },
+        { "name": "TEMPORARILY_UNAVAILABLE", "description": "A safety dependency or the credit budget is unreachable; retry later (pass-through from the send pipeline; HTTP 503 for credit-budget outages)." }
       ]
     },
     "recipientResult": {

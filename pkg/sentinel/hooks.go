@@ -10,24 +10,26 @@ import (
 	"time"
 )
 
-// RecordSubmission is called from the SMTP submission handler when a
-// DATA payload is successfully accepted and queued. recipients is the
-// number of deliverable recipients in this batch (each counts as one
-// "send" against the volume baseline). fingerprint is the content
-// fingerprint already computed by submission.go; an empty string is
-// fine if the call site doesn't have one.
+// RecordSubmission records attempted recipients for a batch with no bypasses.
+func (e *Engine) RecordSubmission(ctx context.Context, did string, recipients int, fingerprint string) {
+	e.RecordSubmissionWithBypasses(ctx, did, recipients, 0, fingerprint)
+}
+
+// RecordSubmissionWithBypasses records attempted recipients and how many
+// bypassed an unsubscribe suppression and were accepted for delivery.
+// The content fingerprint may be empty.
 //
 // Safe to call on a nil engine — every hook short-circuits to a no-op
 // so call sites don't need a nil guard. Errors are logged at warn
 // level and absorbed; a sentinel write failure must NEVER bubble up to
 // reject a submission that already passed the relay's own gates.
-func (e *Engine) RecordSubmission(ctx context.Context, did string, recipients int, fingerprint string) {
+func (e *Engine) RecordSubmissionWithBypasses(ctx context.Context, did string, recipients, bypasses int, fingerprint string) {
 	if e == nil || !e.enabled.Load() || did == "" {
 		return
 	}
 	start := e.now()
 	defer e.observeHook("submission", start)
-	if err := e.store.RecordSentinelSubmission(ctx, did, recipients, fingerprint, start); err != nil {
+	if err := e.store.RecordSentinelSubmissionWithBypasses(ctx, did, recipients, bypasses, fingerprint, start); err != nil {
 		log.Printf("sentinel.record_submission_error: did=%s error=%v", did, err)
 	}
 }

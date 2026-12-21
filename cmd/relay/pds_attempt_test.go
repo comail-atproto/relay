@@ -25,7 +25,7 @@ type fakePDSAttemptHost struct {
 
 func runPDSAttempt(ctx context.Context, host pdsAttemptHost, actor string, claim pdsClaim, deliver func(context.Context, pdsState, []byte) ([]pdsOutcome, error)) ([]pdsOutcome, error) {
 	claim.TargetDigest = pdsTargetDigest(pdsTarget{RepoDID: actor})
-	return runPDSAttemptWithPreparation(ctx, host, actor, claim, nil, deliver)
+	return runPDSAttemptWithPreparation(ctx, host, actor, claim, nil, nil, deliver)
 }
 
 func (f *fakePDSAttemptHost) resolve(_ context.Context, actor string) (pdsTarget, error) {
@@ -55,7 +55,10 @@ func TestPDSAttemptRetriesLostClaimWithSameToken(t *testing.T) {
 		t.Fatalf("claims=%d writes=%d", host.claims, host.writes)
 	}
 }
-func (f *fakePDSAttemptHost) message(context.Context, pdsTarget, pdsClaim, pdsState) ([]byte, error) {
+func (f *fakePDSAttemptHost) message(_ context.Context, _ pdsTarget, claim pdsClaim, state pdsState) ([]byte, error) {
+	if state.message != nil && !claim.readAfterPreparation {
+		return bytes.Clone(state.message), nil
+	}
 	f.reads++
 	return append([]byte(nil), f.raw...), f.readErr
 }
@@ -122,6 +125,24 @@ func TestConcurrentPDSAttemptsHaveOneHostClaimWinner(t *testing.T) {
 	}
 }
 
+func TestPDSAttemptRechecksSentAfterAccounting(t *testing.T) {
+	actor := "did:plc:actor"
+	claim := pdsClaim{TargetDigest: pdsTargetDigest(pdsTarget{RepoDID: actor}), OperationID: "op", RequestDigest: "digest", Attempt: 1, Recipients: []string{"bob@example.test"}}
+	host := &fakePDSAttemptHost{state: pdsState{Intent: pdsIntent{OperationID: claim.OperationID}, message: []byte("previously in Sent")}}
+	removed := errors.New("message left Sent")
+	prepare := func(context.Context) error {
+		host.readErr = removed
+		return nil
+	}
+	_, err := runPDSAttemptWithPreparation(t.Context(), host, actor, claim, nil, prepare, func(context.Context, pdsState, []byte) ([]pdsOutcome, error) {
+		t.Fatal("delivered a message removed during accounting")
+		return nil, nil
+	})
+	if !errors.Is(err, removed) || host.reads != 1 || host.writes != 1 || host.last[0].Status != "retry" {
+		t.Fatalf("reads=%d writes=%d outcomes=%v err=%v", host.reads, host.writes, host.last, err)
+	}
+}
+
 func TestPDSAttemptPreparesAccountingBeforeFailedMessageRead(t *testing.T) {
 	store := relaystoretest.NewWithPIIKey(t, relaystore.PIIKey(bytes.Repeat([]byte{7}, 32)))
 	actor := "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"
@@ -135,13 +156,13 @@ func TestPDSAttemptPreparesAccountingBeforeFailedMessageRead(t *testing.T) {
 	deliver := func(context.Context, pdsState, []byte) ([]pdsOutcome, error) {
 		return []pdsOutcome{{Recipient: "bob@example.test", Status: "accepted", SMTPCode: 250}}, nil
 	}
-	if _, err := runPDSAttemptWithPreparation(t.Context(), host, actor, claim, prepare, deliver); err == nil || host.writes != 1 || host.last[0].Status != "retry" {
+	if _, err := runPDSAttemptWithPreparation(t.Context(), host, actor, claim, nil, prepare, deliver); err == nil || host.writes != 1 || host.last[0].Status != "retry" {
 		t.Fatalf("host=%+v err=%v", host, err)
 	}
 	claim.Attempt = 2
 	host.readErr = nil
 	host.raw = []byte("synthetic")
-	if _, err := runPDSAttemptWithPreparation(t.Context(), host, actor, claim, prepare, deliver); err != nil {
+	if _, err := runPDSAttemptWithPreparation(t.Context(), host, actor, claim, nil, prepare, deliver); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -149,7 +170,7 @@ func TestPDSAttemptPreparesAccountingBeforeFailedMessageRead(t *testing.T) {
 func TestPDSAttemptRejectsDifferentTargetBeforeClaim(t *testing.T) {
 	host := &fakePDSAttemptHost{}
 	claim := pdsClaim{OperationID: "op", RequestDigest: "digest", Attempt: 1, Recipients: []string{"bob@example.test"}, TargetDigest: "sha256-wrong"}
-	_, err := runPDSAttemptWithPreparation(t.Context(), host, "did:plc:actor", claim, nil, func(context.Context, pdsState, []byte) ([]pdsOutcome, error) {
+	_, err := runPDSAttemptWithPreparation(t.Context(), host, "did:plc:actor", claim, nil, nil, func(context.Context, pdsState, []byte) ([]pdsOutcome, error) {
 		t.Fatal("unexpected delivery")
 		return nil, nil
 	})

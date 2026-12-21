@@ -90,7 +90,9 @@ func TestSubmissionEnqueueFailureKeepsQuota(t *testing.T) {
 	}
 	member := buildSendAuthMember(mwd, &mwd.Domains[0])
 	at := time.Now().UTC()
-	outcomes, err := rig.h.acceptWithDelivery(t.Context(), member, "alice@"+rig.domain, []string{"bob@example.test"}, []byte(minimalRFC5322(rig.domain)), false, func(context.Context, *relay.QueueEntry) error { return errors.New("uncertain enqueue") }, nil)
+	outcomes, err := rig.h.acceptWithDelivery(t.Context(), member, "alice@"+rig.domain, []string{"bob@example.test"}, []byte(minimalRFC5322(rig.domain)), false, func(context.Context, *relay.QueueEntry) (bool, error) {
+		return false, errors.New("uncertain enqueue")
+	}, nil)
 	if err != nil || len(outcomes) != 1 || outcomes[0].Err == nil {
 		t.Fatalf("outcomes=%+v err=%v", outcomes, err)
 	}

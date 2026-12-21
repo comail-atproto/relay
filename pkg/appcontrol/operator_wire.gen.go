@@ -171,6 +171,11 @@ func (c *OperatorClient) GetMemberMailState(ctx context.Context, did string) (*r
 	err := c.wire.callValues(ctx, "GetMemberMailState", []any{did}, &result0)
 	return result0, err
 }
+func (c *OperatorClient) ListPausedSendingDomains(ctx context.Context, after string) (relaystore.PausedSendingDomainsPage, error) {
+	var result0 relaystore.PausedSendingDomainsPage
+	err := c.wire.callValues(ctx, "ListPausedSendingDomains", []any{after}, &result0)
+	return result0, err
+}
 func (c *OperatorClient) GetProviderDeliveryHold(ctx context.Context, id int64) (relaystore.ProviderDeliveryHold, error) {
 	var result0 relaystore.ProviderDeliveryHold
 	err := c.wire.callValues(ctx, "GetProviderDeliveryHold", []any{id}, &result0)
@@ -763,6 +768,18 @@ func RegisterOperatorStore(server *Server, store OperatorStore, observed func(st
 		return resultValues(result0)
 	})
 	server.permissions["GetMemberMailState"] = operatorStorePermission("GetMemberMailState", true)
+	Register(server, "ListPausedSendingDomains", func(ctx context.Context, in arguments) (values, error) {
+		var after string
+		if err := decodeValues(in.Arguments, &after); err != nil {
+			return values{}, err
+		}
+		result0, err := store.ListPausedSendingDomains(ctx, after)
+		if err != nil {
+			return values{}, err
+		}
+		return resultValues(result0)
+	})
+	server.permissions["ListPausedSendingDomains"] = operatorStorePermission("ListPausedSendingDomains", true)
 	Register(server, "GetProviderDeliveryHold", func(ctx context.Context, in arguments) (values, error) {
 		var id int64
 		if err := decodeValues(in.Arguments, &id); err != nil {

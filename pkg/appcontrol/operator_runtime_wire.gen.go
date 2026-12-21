@@ -43,6 +43,30 @@ func (c *OperatorRuntimeClient) ReviewSentinelAlert(ctx context.Context, did str
 	err := c.wire.callValues(ctx, "ReviewSentinelAlert", []any{did, alertID, reason, actor}, &result0)
 	return result0, err
 }
+func (c *OperatorRuntimeClient) ListSupportPolicies(ctx context.Context) ([]relaystore.SupportPolicy, error) {
+	var result0 []relaystore.SupportPolicy
+	err := c.wire.callValues(ctx, "ListSupportPolicies", []any{}, &result0)
+	return result0, err
+}
+func (c *OperatorRuntimeClient) AssignSupportTier(ctx context.Context, did string, tier string, reason string, actor string) error {
+	err := c.wire.callValues(ctx, "AssignSupportTier", []any{did, tier, reason, actor})
+	return err
+}
+func (c *OperatorRuntimeClient) GetSenderSupport(ctx context.Context, did string) (relaystore.MemberSupport, error) {
+	var result0 relaystore.MemberSupport
+	err := c.wire.callValues(ctx, "GetSenderSupport", []any{did}, &result0)
+	return result0, err
+}
+func (c *OperatorRuntimeClient) GetOspreyReview(ctx context.Context, did string) (relay.OspreyReviewSnapshot, error) {
+	var result0 relay.OspreyReviewSnapshot
+	err := c.wire.callValues(ctx, "GetOspreyReview", []any{did}, &result0)
+	return result0, err
+}
+func (c *OperatorRuntimeClient) ReviewOspreyLabel(ctx context.Context, did string, label string, revision string, reason string, actor string) (bool, error) {
+	var result0 bool
+	err := c.wire.callValues(ctx, "ReviewOspreyLabel", []any{did, label, revision, reason, actor}, &result0)
+	return result0, err
+}
 func (c *OperatorRuntimeClient) GetFlagDefinitions(ctx context.Context) ([]FlagDefinition, error) {
 	var result0 []FlagDefinition
 	err := c.wire.callValues(ctx, "GetFlagDefinitions", []any{}, &result0)
@@ -110,13 +134,42 @@ func (c *OperatorRuntimeClient) FireTestPage(ctx context.Context) (string, error
 	err := c.wire.callValues(ctx, "FireTestPage", []any{}, &result0)
 	return result0, err
 }
+func (c *OperatorRuntimeClient) GetInboxSendingPause(ctx context.Context, did string) (relaystore.InboxSendingPause, error) {
+	var result0 relaystore.InboxSendingPause
+	err := c.wire.callValues(ctx, "GetInboxSendingPause", []any{did}, &result0)
+	return result0, err
+}
+func (c *OperatorRuntimeClient) SetInboxSendingPause(ctx context.Context, did string, paused bool, reason string, actor string) (relaystore.InboxSendingPause, error) {
+	var result0 relaystore.InboxSendingPause
+	err := c.wire.callValues(ctx, "SetInboxSendingPause", []any{did, paused, reason, actor}, &result0)
+	return result0, err
+}
+func (c *OperatorRuntimeClient) GetMemberSendingHealth(ctx context.Context, did string) (*MemberSendingHealth, error) {
+	var result0 *MemberSendingHealth
+	err := c.wire.callValues(ctx, "GetMemberSendingHealth", []any{did}, &result0)
+	return result0, err
+}
+func (c *OperatorRuntimeClient) UnpauseSendingDomain(ctx context.Context, did string, domain string, pausedAt time.Time, previousReason string, reason string, actor string) error {
+	err := c.wire.callValues(ctx, "UnpauseSendingDomain", []any{did, domain, pausedAt, previousReason, reason, actor})
+	return err
+}
+func (c *OperatorRuntimeClient) ListMemberWarmupDomains(ctx context.Context, did string) ([]string, error) {
+	var result0 []string
+	err := c.wire.callValues(ctx, "ListMemberWarmupDomains", []any{did}, &result0)
+	return result0, err
+}
+func (c *OperatorRuntimeClient) SendWarmupForDomain(ctx context.Context, did string, domain string) (*relay.WarmupResult, error) {
+	var result0 *relay.WarmupResult
+	err := c.wire.callValues(ctx, "SendWarmupForDomain", []any{did, domain}, &result0)
+	return result0, err
+}
 
 // CheckCompatibility verifies every operation required by this client.
 func (c *OperatorRuntimeClient) CheckCompatibility(ctx context.Context) error {
 	return c.wire.RequireMethods(ctx, "GetSentinelEnabled", "SetSentinelOverride", "EscalateSentinel", "UnblockSentinel", "GetFlagDefinitions", "GetFlagsState", "ApplyFlagOverride", "QueueDepth", "ProviderHeldDepth", "QueryLabels", "QueryLabelsWithStatus", "FireMemberWelcome", "NotifyStateChange", "SendWarmup", "SendOperatorBatch", "WarmupStatus", "SetWarmupPaused", "FireTestPage")
 }
 
-// RegisterOperatorRuntime exposes only OperatorRuntime's versioned operations. observed runs
+// RegisterOperatorRuntime exposes only OperatorRuntime's versioned operations and any supported OperatorWarmupRuntime operations. observed runs
 // after successful writes, before a response, for authority-owned cache invalidation.
 func RegisterOperatorRuntime(server *Server, store OperatorRuntime, observed func(string)) {
 	Register(server, "GetSentinelEnabled", func(ctx context.Context, in arguments) (values, error) {
@@ -212,6 +265,84 @@ func RegisterOperatorRuntime(server *Server, store OperatorRuntime, observed fun
 		return resultValues(result0)
 	})
 	server.permissions["ReviewSentinelAlert"] = operatorStorePermission("ReviewSentinelAlert", false)
+	Register(server, "ListSupportPolicies", func(ctx context.Context, in arguments) (values, error) {
+		if err := decodeValues(in.Arguments); err != nil {
+			return values{}, err
+		}
+		result0, err := store.ListSupportPolicies(ctx)
+		if err != nil {
+			return values{}, err
+		}
+		return resultValues(result0)
+	})
+	server.permissions["ListSupportPolicies"] = operatorStorePermission("ListSupportPolicies", true)
+	Register(server, "AssignSupportTier", func(ctx context.Context, in arguments) (values, error) {
+		var did string
+		var tier string
+		var reason string
+		var actor string
+		if err := decodeValues(in.Arguments, &did, &tier, &reason, &actor); err != nil {
+			return values{}, err
+		}
+		if principal, ok := verifiedActor(ctx); ok {
+			actor = principal
+		}
+		err := store.AssignSupportTier(ctx, did, tier, reason, actor)
+		if err != nil {
+			return values{}, err
+		}
+		if observed != nil {
+			observed("AssignSupportTier")
+		}
+		return resultValues()
+	})
+	server.permissions["AssignSupportTier"] = operatorStorePermission("AssignSupportTier", false)
+	Register(server, "GetSenderSupport", func(ctx context.Context, in arguments) (values, error) {
+		var did string
+		if err := decodeValues(in.Arguments, &did); err != nil {
+			return values{}, err
+		}
+		result0, err := store.GetSenderSupport(ctx, did)
+		if err != nil {
+			return values{}, err
+		}
+		return resultValues(result0)
+	})
+	server.permissions["GetSenderSupport"] = operatorStorePermission("GetSenderSupport", true)
+	Register(server, "GetOspreyReview", func(ctx context.Context, in arguments) (values, error) {
+		var did string
+		if err := decodeValues(in.Arguments, &did); err != nil {
+			return values{}, err
+		}
+		result0, err := store.GetOspreyReview(ctx, did)
+		if err != nil {
+			return values{}, err
+		}
+		return resultValues(result0)
+	})
+	server.permissions["GetOspreyReview"] = operatorStorePermission("GetOspreyReview", true)
+	Register(server, "ReviewOspreyLabel", func(ctx context.Context, in arguments) (values, error) {
+		var did string
+		var label string
+		var revision string
+		var reason string
+		var actor string
+		if err := decodeValues(in.Arguments, &did, &label, &revision, &reason, &actor); err != nil {
+			return values{}, err
+		}
+		if principal, ok := verifiedActor(ctx); ok {
+			actor = principal
+		}
+		result0, err := store.ReviewOspreyLabel(ctx, did, label, revision, reason, actor)
+		if err != nil {
+			return values{}, err
+		}
+		if observed != nil {
+			observed("ReviewOspreyLabel")
+		}
+		return resultValues(result0)
+	})
+	server.permissions["ReviewOspreyLabel"] = operatorStorePermission("ReviewOspreyLabel", false)
 	Register(server, "GetFlagDefinitions", func(ctx context.Context, in arguments) (values, error) {
 		if err := decodeValues(in.Arguments); err != nil {
 			return values{}, err
@@ -402,4 +533,102 @@ func RegisterOperatorRuntime(server *Server, store OperatorRuntime, observed fun
 		return resultValues(result0)
 	})
 	server.permissions["FireTestPage"] = operatorStorePermission("FireTestPage", false)
+	Register(server, "GetInboxSendingPause", func(ctx context.Context, in arguments) (values, error) {
+		var did string
+		if err := decodeValues(in.Arguments, &did); err != nil {
+			return values{}, err
+		}
+		result0, err := store.GetInboxSendingPause(ctx, did)
+		if err != nil {
+			return values{}, err
+		}
+		return resultValues(result0)
+	})
+	server.permissions["GetInboxSendingPause"] = operatorStorePermission("GetInboxSendingPause", true)
+	Register(server, "SetInboxSendingPause", func(ctx context.Context, in arguments) (values, error) {
+		var did string
+		var paused bool
+		var reason string
+		var actor string
+		if err := decodeValues(in.Arguments, &did, &paused, &reason, &actor); err != nil {
+			return values{}, err
+		}
+		if principal, ok := verifiedActor(ctx); ok {
+			actor = principal
+		}
+		result0, err := store.SetInboxSendingPause(ctx, did, paused, reason, actor)
+		if err != nil {
+			return values{}, err
+		}
+		if observed != nil {
+			observed("SetInboxSendingPause")
+		}
+		return resultValues(result0)
+	})
+	server.permissions["SetInboxSendingPause"] = operatorStorePermission("SetInboxSendingPause", false)
+	Register(server, "GetMemberSendingHealth", func(ctx context.Context, in arguments) (values, error) {
+		var did string
+		if err := decodeValues(in.Arguments, &did); err != nil {
+			return values{}, err
+		}
+		result0, err := store.GetMemberSendingHealth(ctx, did)
+		if err != nil {
+			return values{}, err
+		}
+		return resultValues(result0)
+	})
+	server.permissions["GetMemberSendingHealth"] = operatorStorePermission("GetMemberSendingHealth", true)
+	Register(server, "UnpauseSendingDomain", func(ctx context.Context, in arguments) (values, error) {
+		var did string
+		var domain string
+		var pausedAt time.Time
+		var previousReason string
+		var reason string
+		var actor string
+		if err := decodeValues(in.Arguments, &did, &domain, &pausedAt, &previousReason, &reason, &actor); err != nil {
+			return values{}, err
+		}
+		if principal, ok := verifiedActor(ctx); ok {
+			actor = principal
+		}
+		err := store.UnpauseSendingDomain(ctx, did, domain, pausedAt, previousReason, reason, actor)
+		if err != nil {
+			return values{}, err
+		}
+		if observed != nil {
+			observed("UnpauseSendingDomain")
+		}
+		return resultValues()
+	})
+	server.permissions["UnpauseSendingDomain"] = operatorStorePermission("UnpauseSendingDomain", false)
+	if store, ok := store.(OperatorWarmupRuntime); ok {
+		Register(server, "ListMemberWarmupDomains", func(ctx context.Context, in arguments) (values, error) {
+			var did string
+			if err := decodeValues(in.Arguments, &did); err != nil {
+				return values{}, err
+			}
+			result0, err := store.ListMemberWarmupDomains(ctx, did)
+			if err != nil {
+				return values{}, err
+			}
+			return resultValues(result0)
+		})
+		server.permissions["ListMemberWarmupDomains"] = operatorStorePermission("ListMemberWarmupDomains", true)
+		Register(server, "SendWarmupForDomain", func(ctx context.Context, in arguments) (values, error) {
+			var did string
+			var domain string
+			if err := decodeValues(in.Arguments, &did, &domain); err != nil {
+				return values{}, err
+			}
+			result0, err := store.SendWarmupForDomain(ctx, did, domain)
+			if err != nil {
+				return values{}, err
+			}
+			if observed != nil {
+				observed("SendWarmupForDomain")
+			}
+			return resultValues(result0)
+		})
+		server.permissions["SendWarmupForDomain"] = operatorStorePermission("SendWarmupForDomain", false)
+	}
 }

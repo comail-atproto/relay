@@ -90,11 +90,6 @@ func WithClock(now func() time.Time) Option {
 	return func(d *Dispatcher) { d.now = now }
 }
 
-// WithLogger replaces the dispatcher's logger.
-func WithLogger(l *log.Logger) Option {
-	return func(d *Dispatcher) { d.logger = l }
-}
-
 // New uses an SSRF-protected HTTP client unless an option replaces it.
 // Run starts polling; RunOnce processes one batch.
 func New(store Store, opts ...Option) *Dispatcher {

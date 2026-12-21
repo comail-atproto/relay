@@ -55,11 +55,11 @@ type TombstoneStats struct {
 // interval: how often to run the full pass. 24h is sensible for production.
 // requestDelay: minimum gap between PLC requests within a single pass,
 // for fair-use compliance. 500ms = 2 req/s.
-func NewTombstoneChecker(manager *label.Manager, st *store.Store, plcURL string, interval, requestDelay time.Duration) *TombstoneChecker {
+func NewTombstoneChecker(manager *label.Manager, st *store.Store, plcURL string, client *http.Client, interval, requestDelay time.Duration) *TombstoneChecker {
 	return &TombstoneChecker{
 		manager:  manager,
 		store:    st,
-		client:   &http.Client{Timeout: 30 * time.Second},
+		client:   client,
 		plcURL:   strings.TrimRight(plcURL, "/"),
 		interval: interval,
 		delay:    requestDelay,

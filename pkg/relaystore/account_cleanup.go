@@ -102,6 +102,9 @@ func (s *Store) CleanupAccountMail(ctx context.Context, did string, c AccountCle
 			return err
 		}
 	case "gdpr":
+		if _, err := tx.ExecContext(ctx, "DELETE FROM member_support_tiers WHERE member_did=?", did); err != nil {
+			return err
+		}
 		if _, err := s.anonymizeFeedbackEventsTx(ctx, tx, did, anonDID, anonRecipient); err != nil {
 			return err
 		}

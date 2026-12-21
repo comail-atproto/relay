@@ -16,6 +16,24 @@ import (
 	"github.com/comail-atproto/comail-relay/pkg/relaystore/relaystoretest"
 )
 
+func TestHTTPWarmupRejectsDomainSelection(t *testing.T) {
+	api, _ := testAccountAPI(t)
+	api.SetWarmupSender(relay.NewWarmupSender(relay.WarmupConfig{
+		SeedAddresses: []string{"seed@example.test"},
+		MemberLookup: func(context.Context, string) (*relay.MemberWithDomains, error) {
+			t.Fatal("request with a domain reached the warmup sender")
+			return nil, nil
+		},
+	}))
+	for _, domain := range []string{"secondary.example.test", "", "%"} {
+		w := httptest.NewRecorder()
+		api.ServeHTTP(w, authedRequest(http.MethodPost, "/admin/warmup?did=did:plc:aaaaaaaaaaaaaaaaaaaaaaaa&domain="+domain, nil))
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("domain=%q: status=%d, want 400", domain, w.Code)
+		}
+	}
+}
+
 func TestTestSendRejectsInvalidAddressBeforeSender(t *testing.T) {
 	api, store := testAccountAPI(t)
 	const did = "did:plc:mail-owner"

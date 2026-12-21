@@ -27,7 +27,11 @@ type piiTable struct {
 }
 
 var piiTables = []piiTable{
-	{"domain_mail_state", "domain", []string{"dkim_rsa_privkey", "dkim_ed_privkey"}, true, false},
+	{"domain_mail_state", "domain", []string{
+		"dkim_rsa_privkey", "dkim_ed_privkey",
+		"pending_dkim_rsa_privkey", "pending_dkim_ed_privkey",
+		"previous_dkim_rsa_privkey", "previous_dkim_ed_privkey",
+	}, true, false},
 	{"inbound_webhook_endpoints", "id", []string{"hmac_secret", "static_headers"}, false, false},
 	{"webhook_endpoints", "id", []string{"secret"}, false, false},
 	{"pending_notifications", "id", []string{"payload"}, false, true},

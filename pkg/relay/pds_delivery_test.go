@@ -3,12 +3,15 @@ package relay
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -27,13 +30,61 @@ func TestPDSDeliveryRequiresCurrentAuthorization(t *testing.T) {
 	}
 }
 
+func TestPDSDeliveryLogsRetryStage(t *testing.T) {
+	for _, stage := range []string{"authorization", "mx_lookup", "connect", "smtp_setup"} {
+		t.Run(stage, func(t *testing.T) {
+			var output bytes.Buffer
+			oldWriter, oldFlags := log.Writer(), log.Flags()
+			log.SetOutput(&output)
+			log.SetFlags(0)
+			t.Cleanup(func() { log.SetOutput(oldWriter); log.SetFlags(oldFlags) })
+
+			privateError := errors.New("private upstream response from secret.example.test")
+			q := NewQueue(nil, QueueConfig{
+				ReleaseAuthorizer: func(context.Context, *QueueEntry) error {
+					if stage == "authorization" {
+						return privateError
+					}
+					return nil
+				},
+				LookupMX: func(context.Context, string) ([]*net.MX, error) {
+					if stage == "mx_lookup" {
+						return nil, privateError
+					}
+					return []*net.MX{{Host: "secret.example.test"}}, nil
+				},
+				DialMX: func(context.Context, string) (net.Conn, error) {
+					if stage == "connect" {
+						return nil, &net.OpError{Op: "dial", Err: privateError}
+					}
+					client, server := net.Pipe()
+					server.Close()
+					return client, nil
+				},
+			})
+			result := q.DeliverPDS(t.Context(), &QueueEntry{MemberDID: "did:plc:private", From: "sender@example.test", To: NewRecipientFromEmail("recipient@example.test"), Data: []byte("private mail")})
+			wantStatus := "deferred"
+			if stage == "authorization" {
+				wantStatus = DeliveryStatusAuthorizationDeferred
+			}
+			if result.Status != wantStatus || result.SMTPCode != 0 {
+				t.Fatalf("status %q, SMTP code %d", result.Status, result.SMTPCode)
+			}
+			want := regexp.MustCompile("^delivery[.]pds_retry: stage=" + stage + " smtp_code=0 elapsed_ms=[0-9]+\n$")
+			if !want.MatchString(output.String()) {
+				t.Errorf("unexpected diagnostic: %q", output.String())
+			}
+		})
+	}
+}
+
 func TestPDSDeliveryKeepsTemporarySMTPCode(t *testing.T) {
 	inbox := startMockSMTP(t, mockBehavior{dataCode: 451})
 	defer inbox.close()
 	result := deliverPDSMessageWith(t.Context(), &QueueEntry{From: "a@example.test", To: NewRecipientFromEmail("b@example.test"), Data: []byte("Subject: test\r\n\r\nbody\r\n")}, "relay.example.test", func(context.Context, string) ([]*net.MX, error) {
 		return []*net.MX{{Host: "mx.example.test"}}, nil
 	}, dialTo(inbox.addr), nil)
-	if result.Status != "deferred" || result.SMTPCode != 451 {
+	if result.Status != "deferred" || result.SMTPCode != 451 || result.retryStage != "smtp" {
 		t.Fatalf("result=%+v", result)
 	}
 }
@@ -273,5 +324,38 @@ func TestPDSDeliveryAcceptsOnlyExclusiveDSNNever(t *testing.T) {
 	_, _, err = deliverToMXWithDSN(t.Context(), "mx.example.test", "a@example.test", "b@example.test", []byte("Subject: test\r\n\r\nbody"), "relay.example.test", dial, []string{"NEVER", "FAILURE"})
 	if err == nil || calls != 0 {
 		t.Fatalf("mixed NEVER was not rejected: calls=%d err=%v", calls, err)
+	}
+}
+
+func deliverToMXWithDSN(ctx context.Context, mxHost, from, to string, data []byte, relayDomain string, dialMX func(context.Context, string) (net.Conn, error), notify []string) (int, string, error) {
+	var session mxSession
+	defer session.close()
+	return session.deliver(ctx, mxHost, from, to, data, relayDomain, dialMX, notify, true)
+}
+
+func TestPDSRechecksProviderHoldOnOpenConnection(t *testing.T) {
+	mx := startMockSMTP(t, mockBehavior{})
+	defer mx.close()
+	gate := &fakeProviderHoldGate{holdID: 42}
+	var domain PDSDeliveryDomain
+	defer domain.Close()
+	lookups := 0
+	deliver := func(recipient string) DeliveryResult {
+		return deliverPDSMessageWith(t.Context(), &QueueEntry{PDSDomain: &domain, From: "sender@example.test", To: NewRecipientFromEmail(recipient), Data: []byte("Subject: test\r\n\r\nbody")}, "relay.example", func(context.Context, string) ([]*net.MX, error) {
+			lookups++
+			return []*net.MX{{Host: "mx.mail.protection.outlook.com."}}, nil
+		}, dialTo(mx.addr), gate)
+	}
+	if got := deliver("one@example.test"); got.Status != "sent" {
+		t.Fatalf("first delivery = %+v", got)
+	}
+	gate.held = true
+	if got := deliver("two@example.test"); got.Status != DeliveryStatusProviderHeld || got.ProviderHoldID != 42 {
+		t.Fatalf("held delivery = %+v", got)
+	}
+	mx.mu.Lock()
+	defer mx.mu.Unlock()
+	if len(mx.received) != 1 || lookups != 1 {
+		t.Fatalf("messages=%d lookups=%d, want one each", len(mx.received), lookups)
 	}
 }

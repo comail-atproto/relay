@@ -34,11 +34,12 @@ import (
 )
 
 type testFBLProcessor struct {
-	mu   sync.Mutex
-	seen map[string]bool
+	mu           sync.Mutex
+	seen         map[string]bool
+	senderDomain string
 }
 
-func (c *testFBLProcessor) ProcessFBLReport(_ context.Context, memberDID, messageID, originalRecipient, recipientHash, feedbackType string) (bool, bool, bool, error) {
+func (c *testFBLProcessor) ProcessFBLReport(_ context.Context, memberDID, senderDomain, messageID, originalRecipient, recipientHash, feedbackType, _ string) (bool, bool, bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.seen == nil {
@@ -49,6 +50,7 @@ func (c *testFBLProcessor) ProcessFBLReport(_ context.Context, memberDID, messag
 		return false, false, false, nil
 	}
 	c.seen[key] = true
+	c.senderDomain = senderDomain
 	return true, false, false, nil
 }
 
@@ -245,12 +247,17 @@ func TestFBLAuth_ValidDKIM_IsAttributed(t *testing.T) {
 	srv.memberByDID = func(_ context.Context, did string) bool { return did == victimDID }
 	srv.fblVerifier = makeFBLVerifier(keys, "atmos.email")
 	srv.SetFBLAllowedCIDRs([]string{"66.102.0.0/16"})
-	srv.SetFBLReportProcessor(&testFBLProcessor{})
+	processor := &testFBLProcessor{}
+	srv.SetFBLReportProcessor(processor)
 
 	sess := &inboundSession{server: srv, from: "feedback@gmail.com", remoteIP: "66.102.0.1"}
 
 	validFBL := buildSignedFBL(t, victimDID, "atmos.email", signer)
+	validFBL = bytes.Replace(validFBL, []byte("Reported-Domain: atmos.email"), []byte("Reported-Domain: other.example.test"), 1)
 	draft := sess.processFBL("fbl@atmos.email", validFBL)
+	if processor.senderDomain != "atmos.email" {
+		t.Errorf("complaint domain = %q, want signed From domain", processor.senderDomain)
+	}
 
 	mu.Lock()
 	defer mu.Unlock()

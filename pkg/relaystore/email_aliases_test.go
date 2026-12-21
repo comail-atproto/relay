@@ -541,3 +541,33 @@ func TestIncrementAliasBounce_AndTouchForwarded(t *testing.T) {
 		t.Errorf("touch on unknown id: %v", err)
 	}
 }
+
+func TestAddressRulesLeaveExactWebhookMailOutOfCatchAll(t *testing.T) {
+	s := testAliasStore(t)
+	ctx := t.Context()
+	const domain, did = "example.com", "did:plc:owner"
+	insertTestMemberWithDomain(t, s, did, domain)
+	if _, err := s.CreateAlias(ctx, did, "*", domain, "a@example.net,b@example.net"); err != nil {
+		t.Fatal(err)
+	}
+	endpoint, _, err := s.CreateInboundWebhookEndpoint(ctx, &InboundWebhookEndpoint{OwnerDID: did, URL: "https://example.net/hook"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateInboundRoute(ctx, &InboundRoute{OwnerDID: did, MatchDomain: domain, MatchLocalpart: "events", WebhookEndpointID: endpoint}); err != nil {
+		t.Fatal(err)
+	}
+	check := func(local string, want bool) {
+		t.Helper()
+		alias, found, err := s.ResolveAlias(ctx, local, domain)
+		if err != nil || found != want || (found && alias.TargetEmail != "a@example.net,b@example.net") {
+			t.Errorf("email rule for %s: %q, found %v, err %v", local, alias.TargetEmail, found, err)
+		}
+	}
+	check("events", true)
+	if _, err := s.db.ExecContext(ctx, `UPDATE domain_inbound_modes SET effective_mode='forward_all',desired_mode='forward_all' WHERE domain=?`, domain); err != nil {
+		t.Fatal(err)
+	}
+	check("events", false)
+	check("other", true)
+}

@@ -591,7 +591,7 @@ func TestDueAttestations(t *testing.T) {
 	// Due-past
 	pastAtt := &Attestation{DID: "did:plc:b", Domain: "duepast.com", DKIMSelectors: []string{"d"}, CreatedAt: now}
 	mustUpsert(t, s, pastAtt)
-	if err := s.UpdateVerificationState(ctx, "did:plc:b", "duepast.com", VerificationState{
+	if err := s.UpdateVerificationState(ctx, pastAtt, VerificationState{
 		Status: "failed", FailureKind: "transient", AttemptCount: 1, NextCheckAt: now.Add(-time.Minute),
 	}); err != nil {
 		t.Fatal(err)
@@ -600,7 +600,7 @@ func TestDueAttestations(t *testing.T) {
 	// Future — must be excluded
 	futAtt := &Attestation{DID: "did:plc:c", Domain: "future.com", DKIMSelectors: []string{"d"}, CreatedAt: now}
 	mustUpsert(t, s, futAtt)
-	if err := s.UpdateVerificationState(ctx, "did:plc:c", "future.com", VerificationState{
+	if err := s.UpdateVerificationState(ctx, futAtt, VerificationState{
 		Status: "verified", AttemptCount: 0, NextCheckAt: now.Add(time.Hour),
 	}); err != nil {
 		t.Fatal(err)
@@ -627,10 +627,11 @@ func TestUpdateVerificationStateRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 
-	mustUpsert(t, s, &Attestation{DID: "did:plc:x", Domain: "rt.com", DKIMSelectors: []string{"d"}, CreatedAt: now})
+	att := &Attestation{DID: "did:plc:x", Domain: "rt.com", DKIMSelectors: []string{"d"}, CreatedAt: now}
+	mustUpsert(t, s, att)
 
 	// Transient failure: verified stays false, last_verified stays zero.
-	if err := s.UpdateVerificationState(ctx, "did:plc:x", "rt.com", VerificationState{
+	if err := s.UpdateVerificationState(ctx, att, VerificationState{
 		Status: "failed", FailureKind: "transient", LastError: "DKIM: no record",
 		AttemptCount: 3, NextCheckAt: now.Add(2 * time.Minute),
 	}); err != nil {
@@ -657,7 +658,7 @@ func TestUpdateVerificationStateRoundTrip(t *testing.T) {
 	}
 
 	// Now verified: verified=true, last_verified set, attempt_count reset.
-	if err := s.UpdateVerificationState(ctx, "did:plc:x", "rt.com", VerificationState{
+	if err := s.UpdateVerificationState(ctx, att, VerificationState{
 		Status: "verified", AttemptCount: 0, NextCheckAt: now.Add(6 * time.Hour),
 	}); err != nil {
 		t.Fatal(err)

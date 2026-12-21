@@ -3,7 +3,9 @@ package relaystore
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"strings"
 	"time"
@@ -53,8 +55,17 @@ func (s *Store) ProvisionInboxDomain(ctx context.Context, did, domain, claim str
 		if owner != did || inboxClaim != "" && inboxClaim != claim {
 			return keys, ErrAccountHandoffConflict
 		}
-		if oldClaim != "inbox:"+claim && (accountErr != nil || oldClaim != ownershipID) {
-			return keys, ErrAccountHandoffConflict
+		if oldClaim != "inbox:"+claim {
+			// An abandoned Builders enrollment may have rewritten the
+			// ownership without an Accounts row. Re-provisioning the claim
+			// Inbox already holds must still succeed.
+			if accountErr == nil {
+				if oldClaim != ownershipID {
+					return keys, ErrAccountHandoffConflict
+				}
+			} else if inboxClaim != claim {
+				return keys, ErrAccountHandoffConflict
+			}
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE domain_mail_state SET inbox_claim_id=? WHERE domain=?`, claim, domain); err != nil {
 			return keys, err
@@ -87,12 +98,50 @@ func (s *Store) ProvisionInboxDomain(ctx context.Context, did, domain, claim str
 }
 
 func (s *Store) GetInboxDomainSigningKeys(ctx context.Context, did, domain, claim string) (DomainSigningKeys, error) {
+	var ownership string
+	err := s.db.QueryRowContext(ctx, `SELECT ownership_id FROM domain_mail_state WHERE domain=? AND member_did=? AND inbox_claim_id=? AND inbox_claim_id<>''`, domain, did, claim).Scan(&ownership)
+	if err != nil {
+		return DomainSigningKeys{}, err
+	}
+	accounts, closeAccounts, err := s.accountSnapshot(ctx)
+	if err != nil {
+		return DomainSigningKeys{}, err
+	}
+	defer closeAccounts()
+	matches, err := inboxClaimEnrollmentMatches(ctx, accounts, did, domain, ownership)
+	if err != nil {
+		return DomainSigningKeys{}, err
+	}
+	if !matches {
+		return DomainSigningKeys{}, sql.ErrNoRows
+	}
 	return s.inboxDomainSigningKeys(ctx, s.db, did, domain, claim)
 }
 
+// inboxClaimEnrollmentMatches reports whether an active Inbox claim still owns
+// the signing row. An absent member_domains row means a Builders enrollment is
+// in flight or was abandoned, so the Inbox claim keeps the keys.
+func inboxClaimEnrollmentMatches(ctx context.Context, accounts sqlReader, did, domain, ownership string) (bool, error) {
+	var accountOwner, accountOwnership, deletion string
+	err := accounts.QueryRowContext(ctx, `SELECT did,ownership_id,deletion_operation_id FROM member_domains WHERE domain=?`, domain).
+		Scan(&accountOwner, &accountOwnership, &deletion)
+	if errors.Is(err, sql.ErrNoRows) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return accountOwner == did && deletion == "" && ownership == accountOwnership, nil
+}
+
 func (s *Store) inboxDomainSigningKeys(ctx context.Context, db rowQuerier, did, domain, claim string) (DomainSigningKeys, error) {
+	return s.readDomainSigningKeys(ctx, db, domain, `SELECT selector,dkim_rsa_privkey,dkim_ed_privkey
+		FROM domain_mail_state WHERE domain=? AND member_did=? AND inbox_claim_id=? AND inbox_claim_id<>''`, domain, did, claim)
+}
+
+func (s *Store) readDomainSigningKeys(ctx context.Context, db rowQuerier, domain, query string, args ...any) (DomainSigningKeys, error) {
 	var keys DomainSigningKeys
-	err := db.QueryRowContext(ctx, `SELECT selector,dkim_rsa_privkey,dkim_ed_privkey FROM domain_mail_state WHERE domain=? AND member_did=? AND inbox_claim_id=? AND inbox_claim_id<>''`, domain, did, claim).Scan(&keys.Selector, &keys.RSA, &keys.Ed)
+	err := db.QueryRowContext(ctx, query, args...).Scan(&keys.Selector, &keys.RSA, &keys.Ed)
 	if err != nil {
 		return keys, err
 	}
@@ -126,10 +175,42 @@ func (s *Store) ReleaseInboxDomain(ctx context.Context, did, domain, claim strin
 	if owner != did || current != "" && current != claim {
 		return ErrAccountHandoffConflict
 	}
-	if strings.HasPrefix(ownership, "inbox:") {
-		_, err = tx.ExecContext(ctx, `DELETE FROM domain_mail_state WHERE domain=?`, domain)
-	} else {
+	if current == "" && !strings.HasPrefix(ownership, "inbox:") {
+		// Nothing Inbox-related is left to release; keep the Builders row.
+		return nil
+	}
+	// Builders may own the same domain. Only its active enrollment keeps the
+	// shared key set alive when the Inbox claim is retiring.
+	accounts, closeAccounts, err := s.accountSnapshot(ctx)
+	if err != nil {
+		return err
+	}
+	defer closeAccounts()
+	var buildersOwnership string
+	accountErr := accounts.QueryRowContext(ctx, `SELECT ownership_id FROM member_domains WHERE domain=? AND did=? AND deletion_operation_id=''`, domain, did).Scan(&buildersOwnership)
+	if accountErr != nil && !errors.Is(accountErr, sql.ErrNoRows) {
+		return accountErr
+	}
+	// An unexpired enrollment claim means a Builders commit may still be in
+	// flight. Keep the row so that commit does not lose the shared keys.
+	var pendingToken, pendingExpires string
+	pendingErr := accounts.QueryRowContext(ctx, `SELECT token,expires_at FROM pending_enrollments WHERE did=? AND domain=?`, did, domain).Scan(&pendingToken, &pendingExpires)
+	if pendingErr != nil && !errors.Is(pendingErr, sql.ErrNoRows) {
+		return pendingErr
+	}
+	pendingClaim := ""
+	if pendingErr == nil && parseTime(pendingExpires).After(time.Now()) {
+		digest := sha256.Sum256([]byte(pendingToken))
+		pendingClaim = hex.EncodeToString(digest[:])
+	}
+	if accountErr == nil {
+		_, err = tx.ExecContext(ctx, `UPDATE domain_mail_state SET ownership_id=?, inbox_claim_id='' WHERE domain=?`, buildersOwnership, domain)
+	} else if pendingClaim != "" && pendingClaim == ownership {
 		_, err = tx.ExecContext(ctx, `UPDATE domain_mail_state SET inbox_claim_id='' WHERE domain=?`, domain)
+	} else {
+		// No committed or in-flight Builders enrollment needs the keys. Drop
+		// the row so a later Inbox claim can enroll.
+		_, err = tx.ExecContext(ctx, `DELETE FROM domain_mail_state WHERE domain=?`, domain)
 	}
 	if err != nil {
 		return err
@@ -175,13 +256,17 @@ func (s *Store) InboxDomainClaim(ctx context.Context, did, domain string) (strin
 	if err != nil {
 		return "", err
 	}
-	var conflicting bool
-	if err := s.accountsDB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM member_domains WHERE domain=? AND (did<>? OR ownership_id<>? OR deletion_operation_id<>''))`, domain, did, ownership).Scan(&conflicting); err != nil {
+	accounts, closeAccounts, err := s.accountSnapshot(ctx)
+	if err != nil {
 		return "", err
 	}
-	if conflicting {
+	defer closeAccounts()
+	matches, err := inboxClaimEnrollmentMatches(ctx, accounts, did, domain, ownership)
+	if err != nil {
+		return "", err
+	}
+	if !matches {
 		return "", sql.ErrNoRows
 	}
-
 	return claim, nil
 }

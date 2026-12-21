@@ -539,6 +539,12 @@ type sendErrorCode struct {
 }
 
 func classifySendError(err error) sendErrorCode {
+	if errors.Is(err, relaystore.ErrCreditBudgetUnavailable) {
+		return sendErrorCode{http.StatusServiceUnavailable, "TEMPORARILY_UNAVAILABLE"}
+	}
+	if errors.Is(err, relaystore.ErrInsufficientCredits) {
+		return sendErrorCode{http.StatusPaymentRequired, "INSUFFICIENT_CREDITS"}
+	}
 	var gateErr *submissionGateError
 	if errors.As(err, &gateErr) {
 		switch gateErr.class {

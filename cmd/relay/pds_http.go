@@ -113,6 +113,28 @@ func (h *submissionHandler) HandlePDSSubmission(w http.ResponseWriter, r *http.R
 		h.writePDSSenderError(w, err)
 		return
 	}
+	var declaredSender, heldActor string
+	declared := r.Header.Values("X-Comail-Inbox-Sender")
+	if len(declared) != 0 {
+		address, err := mail.ParseAddress(declared[0])
+		if len(declared) != 1 || err != nil || address.Name != "" || address.Address != declared[0] || strings.LastIndexByte(address.Address, '@') < 1 {
+			http.Error(w, "invalid sender", http.StatusBadRequest)
+			return
+		}
+		declaredSender = address.Address
+	}
+	domain := recipientDomain(declaredSender)
+	if sharedSigner {
+		heldActor = input.ActorDID
+		// Older Inbox releases omit the sender. Hold conservatively until
+		// they can tell us whether this operation uses the shared domain.
+		if domain == "" {
+			domain = "comail.at"
+		}
+	}
+	beforeClaim := func(ctx context.Context) error {
+		return h.checkInboxSendingPause(ctx, heldActor, domain)
+	}
 	claim := pdsClaim{TargetDigest: input.TargetDigest, OperationID: input.OperationID, RequestDigest: input.RequestDigest, Attempt: input.Attempt, Recipients: input.Recipients}
 	var accounting *pdsAccounting
 	var submissionErr error
@@ -127,7 +149,10 @@ func (h *submissionHandler) HandlePDSSubmission(w http.ResponseWriter, r *http.R
 		}
 		return nil
 	}
-	results, err := runPDSAttemptWithPreparation(r.Context(), h.pdsHost, input.ActorDID, claim, prepare, func(ctx context.Context, state pdsState, raw []byte) ([]pdsOutcome, error) {
+	results, err := runPDSAttemptWithPreparation(r.Context(), h.pdsHost, input.ActorDID, claim, beforeClaim, prepare, func(ctx context.Context, state pdsState, raw []byte) ([]pdsOutcome, error) {
+		if declaredSender != "" && state.Intent.Sender != declaredSender {
+			return pdsUnsentOutcomes(input.Recipients, errInvalidPDSSender), nil
+		}
 		address, err := mail.ParseAddress(state.Intent.Sender)
 		if err != nil || address.Name != "" || address.Address != state.Intent.Sender {
 			return pdsUnsentOutcomes(input.Recipients, errInvalidPDSSender), nil
@@ -189,13 +214,20 @@ func (h *submissionHandler) HandlePDSSubmission(w http.ResponseWriter, r *http.R
 		if err := h.checkWithLabelOwner(ctx, actor, address.Address, input.Recipients[0], true, labelOwner); err != nil {
 			return pdsUnsentOutcomes(input.Recipients, err), nil
 		}
+		// A local recipient gets the same bytes on every attempt: the PDS copy
+		// without blind-recipient headers and without per-attempt signatures.
+		var localRaw []byte
+		if sharedSigner && h.inboxLocalDeliveries != nil {
+			localRaw, _ = pdsSMTPMessage(raw)
+			defer clear(localRaw)
+		}
 		deliveries, err := h.acceptPDSWithAccounting(ctx, actor, address.Address, input.Recipients, raw, func(ctx context.Context, entry *relay.QueueEntry) relay.DeliveryResult {
 			entry.DSNNotify = make([]string, len(state.Intent.DSNNotify))
 			for i, value := range state.Intent.DSNNotify {
 				entry.DSNNotify[i] = strings.ToUpper(value)
 			}
 			if sharedSigner {
-				return h.queue.DeliverInboxPDS(ctx, entry)
+				return h.queue.DeliverInboxLocalPDS(ctx, entry, h.inboxLocalDelivery(accounting, input.RequestDigest, input.Attempt, localRaw))
 			}
 			if alias {
 				entry.InboxSigningClaim = accounting.inboxDomainClaim
@@ -215,6 +247,12 @@ func (h *submissionHandler) HandlePDSSubmission(w http.ResponseWriter, r *http.R
 		return outcomes, nil
 	})
 	if err != nil {
+		if errors.Is(err, relay.ErrSendingPaused) {
+			w.Header().Set("Retry-After", "60")
+			w.Header().Set("X-Comail-Inbox-Sending-Paused", "true")
+			http.Error(w, "Sending is temporarily paused. The message stays in the outbox.", http.StatusServiceUnavailable)
+			return
+		}
 		http.Error(w, "PDS delivery not confirmed", http.StatusServiceUnavailable)
 		return
 	}

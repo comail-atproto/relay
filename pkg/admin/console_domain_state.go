@@ -32,12 +32,13 @@ type ConsoleDomainDependencies struct {
 		Detect(context.Context, string, string, string) (bool, error)
 		DetectDNSPublished(context.Context, string, string, string, string) (bool, error)
 	}
-	DKIMDNSCheck  func(context.Context, string, *relay.DKIMKeys) *relay.DKIMDNSResult
-	RelayPublicIP string
-	Timeout       time.Duration
+	DKIMDNSCheck      func(context.Context, string, *relay.DKIMKeys) *relay.DKIMDNSResult
+	InvalidateDKIMDNS func(string)
+	RelayPublicIP     string
+	Timeout           time.Duration
 }
 
-// SetConsoleDomainDependencies installs read-side dependencies before serving.
+// SetConsoleDomainDependencies installs domain dependencies before serving.
 func (a *API) SetConsoleDomainDependencies(deps ConsoleDomainDependencies) {
 	if deps.Timeout <= 0 {
 		deps.Timeout = 4 * time.Second
@@ -431,32 +432,14 @@ func buildSPFValue(relayPublicIP string) string {
 	return fmt.Sprintf("v=spf1 ip4:%s -all", relayPublicIP)
 }
 
-// buildDMARCValue recommends quarantine, which the labeler accepts.
-// Reports always include the relay mailbox and an optional contact mailbox
-// so both manual and Marque publishing populate the DMARC dashboard.
-func buildDMARCValue(contactEmail string) string {
-	return fmt.Sprintf("v=DMARC1; p=quarantine; %s;", joinRUAMailtos(dmarcRUARecipients(contactEmail)))
-}
-
 const DefaultDMARCReportingMailbox = "postmaster@atmos.email"
 
-func dmarcRUARecipients(contactEmail string) []string {
-	c := strings.TrimSpace(contactEmail)
-	if c == "" || strings.EqualFold(c, DefaultDMARCReportingMailbox) {
-		return []string{DefaultDMARCReportingMailbox}
+func buildDMARCValue(contactEmail string) string {
+	contact := strings.TrimSpace(contactEmail)
+	if contact == "" || strings.EqualFold(contact, DefaultDMARCReportingMailbox) {
+		return dns.DMARCValue(DefaultDMARCReportingMailbox)
 	}
-	return []string{c, DefaultDMARCReportingMailbox}
-}
-
-// joinRUAMailtos renders a comma-separated rua= tag, skipping empty entries.
-func joinRUAMailtos(recipients []string) string {
-	uris := make([]string, 0, len(recipients))
-	for _, m := range recipients {
-		if m = strings.TrimSpace(m); m != "" {
-			uris = append(uris, "mailto:"+m)
-		}
-	}
-	return "rua=" + strings.Join(uris, ",")
+	return dns.DMARCValue(contact + "," + DefaultDMARCReportingMailbox)
 }
 
 func dkimDNSVerdict(match, lookupOK, missing bool) string {

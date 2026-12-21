@@ -4,7 +4,9 @@ package relaystore
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"testing"
@@ -112,6 +114,245 @@ func TestSharedSigningRemovalOrders(t *testing.T) {
 	}
 }
 
+func TestBuildersEnrollmentReusesInboxKeys(t *testing.T) {
+	s := preparedTestStore(t, nil)
+	ctx := t.Context()
+	const did, domain = "did:plc:sharedfirstaaaaaaaaaaaa", "shared.test"
+	if err := s.InsertMember(ctx, &Member{DID: did, Status: StatusActive}); err != nil {
+		t.Fatal(err)
+	}
+	inbox, err := s.ProvisionInboxDomain(ctx, did, domain, "claim", func() (DomainSigningKeys, error) {
+		return DomainSigningKeys{Selector: "inboxsel", RSA: []byte("rsa"), Ed: []byte("ed")}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := "builders-token"
+	digest := sha256.Sum256([]byte(token))
+	claim := hex.EncodeToString(digest[:])
+	if _, err := s.accountFixture().ExecContext(ctx, `INSERT INTO pending_enrollments(token,did,domain,created_at,expires_at) VALUES(?,?,?,?,?)`,
+		token, did, domain, formatTime(time.Now()), formatTime(time.Now().Add(time.Hour))); err != nil {
+		t.Fatal(err)
+	}
+	builders, err := s.ProvisionDomain(ctx, did, domain, claim, func() (DomainSigningKeys, error) {
+		t.Fatal("Builders replaced the shared Inbox keys")
+		return DomainSigningKeys{}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if builders.Selector != inbox.Selector || !bytes.Equal(builders.RSA, inbox.RSA) || !bytes.Equal(builders.Ed, inbox.Ed) {
+		t.Fatalf("Builders keys %+v differ from Inbox %+v", builders, inbox)
+	}
+	var ownership, inboxClaim string
+	if err := s.db.QueryRowContext(ctx, `SELECT ownership_id,inbox_claim_id FROM domain_mail_state WHERE domain=?`, domain).Scan(&ownership, &inboxClaim); err != nil || ownership != claim || inboxClaim != "claim" {
+		t.Fatalf("shared ownership = %q %q, %v; want the Builders claim with the Inbox claim intact", ownership, inboxClaim, err)
+	}
+	if keys, err := s.GetInboxDomainSigningKeys(ctx, did, domain, "claim"); err != nil || !bytes.Equal(keys.RSA, inbox.RSA) {
+		t.Fatalf("Inbox keys after Builders enrollment: %+v %v", keys, err)
+	}
+	// Accounts commits the Builders enrollment after Relay returns. Both
+	// products must resolve the same row without another ProvisionDomain call.
+	if _, err := s.accountFixture().ExecContext(ctx, `INSERT INTO member_domains
+		(domain,did,api_key_hash,dkim_rsa_privkey,dkim_ed_privkey,dkim_selector,created_at,ownership_id)
+		VALUES(?,?,?,x'',x'',?,?,?)`, domain, did, []byte("hash"), "builderssel", formatTime(time.Now()), claim); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.InboxDomainClaim(ctx, did, domain); err != nil || got != "claim" {
+		t.Fatalf("Inbox claim after commit = %q, %v", got, err)
+	}
+	if keys, err := s.GetInboxDomainSigningKeys(ctx, did, domain, "claim"); err != nil || !bytes.Equal(keys.RSA, inbox.RSA) {
+		t.Fatalf("Inbox keys after commit: %+v %v", keys, err)
+	}
+	if builders, err := s.GetOwnedMemberDomain(ctx, did, domain); err != nil || builders == nil || !bytes.Equal(builders.DKIMRSAPriv, inbox.RSA) {
+		t.Fatalf("Builders keys after commit: %+v %v", builders, err)
+	}
+	if err := s.ReleaseInboxDomain(ctx, did, domain, "claim"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT ownership_id,inbox_claim_id FROM domain_mail_state WHERE domain=?`, domain).Scan(&ownership, &inboxClaim); err != nil || ownership != claim || inboxClaim != "" {
+		t.Fatalf("released ownership = %q %q, %v; want the Builders claim", ownership, inboxClaim, err)
+	}
+	if builders, err := s.GetOwnedMemberDomain(ctx, did, domain); err != nil || builders == nil || !bytes.Equal(builders.DKIMRSAPriv, inbox.RSA) {
+		t.Fatalf("Builders keys after Inbox release: %+v %v", builders, err)
+	}
+}
+
+func TestAbandonedBuildersEnrollmentKeepsInboxSigning(t *testing.T) {
+	s := preparedTestStore(t, nil)
+	ctx := t.Context()
+	const did, domain = "did:plc:abandonedsigningaaaaaaa", "shared.test"
+	if err := s.InsertMember(ctx, &Member{DID: did, Status: StatusActive}); err != nil {
+		t.Fatal(err)
+	}
+	inbox, err := s.ProvisionInboxDomain(ctx, did, domain, "inbox-claim", func() (DomainSigningKeys, error) {
+		return DomainSigningKeys{Selector: "inboxsel", RSA: []byte("rsa"), Ed: []byte("ed")}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	enroll := func(token string) string {
+		t.Helper()
+		digest := sha256.Sum256([]byte(token))
+		claim := hex.EncodeToString(digest[:])
+		if _, err := s.accountFixture().ExecContext(ctx, `DELETE FROM pending_enrollments WHERE domain=?`, domain); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.accountFixture().ExecContext(ctx, `INSERT INTO pending_enrollments(token,did,domain,created_at,expires_at) VALUES(?,?,?,?,?)`,
+			token, did, domain, formatTime(time.Now()), formatTime(time.Now().Add(time.Hour))); err != nil {
+			t.Fatal(err)
+		}
+		return claim
+	}
+	noGenerate := func() (DomainSigningKeys, error) {
+		t.Fatal("abandoned Builders enrollment replaced the Inbox keys")
+		return DomainSigningKeys{}, nil
+	}
+	if _, err := s.ProvisionDomain(ctx, did, domain, enroll("builders-one"), noGenerate); err != nil {
+		t.Fatal(err)
+	}
+	// Accounts never commits the first Builders enrollment. Inbox must keep
+	// sending and re-provisioning the claim it already holds.
+	if got, err := s.InboxDomainClaim(ctx, did, domain); err != nil || got != "inbox-claim" {
+		t.Fatalf("Inbox claim during abandoned enrollment = %q, %v", got, err)
+	}
+	if again, err := s.ProvisionInboxDomain(ctx, did, domain, "inbox-claim", noGenerate); err != nil || !bytes.Equal(again.RSA, inbox.RSA) {
+		t.Fatalf("Inbox re-provision during abandoned enrollment: %+v %v", again, err)
+	}
+	// The owner retries with a new token. The keys must not rotate.
+	second := enroll("builders-two")
+	keys, err := s.ProvisionDomain(ctx, did, domain, second, noGenerate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if keys.Selector != inbox.Selector || !bytes.Equal(keys.RSA, inbox.RSA) || !bytes.Equal(keys.Ed, inbox.Ed) {
+		t.Fatalf("retry keys %+v differ from Inbox %+v", keys, inbox)
+	}
+	var ownership, claim string
+	if err := s.db.QueryRowContext(ctx, `SELECT ownership_id,inbox_claim_id FROM domain_mail_state WHERE domain=?`, domain).Scan(&ownership, &claim); err != nil || ownership != second || claim != "inbox-claim" {
+		t.Fatalf("row after abandoned retry = %q %q, %v; want the retried Builders claim with the Inbox claim", ownership, claim, err)
+	}
+	// Expire the abandoned pending claim; release then removes the row cleanly.
+	if _, err := s.accountFixture().ExecContext(ctx, `DELETE FROM pending_enrollments WHERE domain=?`, domain); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReleaseInboxDomain(ctx, did, domain, "inbox-claim"); err != nil {
+		t.Fatal(err)
+	}
+	var rows int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM domain_mail_state WHERE domain=?`, domain).Scan(&rows); err != nil || rows != 0 {
+		t.Fatalf("released row count = %d, %v; want the uncommitted Builders row removed", rows, err)
+	}
+	if _, err := s.ProvisionInboxDomain(ctx, did, domain, "next-claim", func() (DomainSigningKeys, error) {
+		return DomainSigningKeys{Selector: "next", RSA: []byte("next-rsa"), Ed: []byte("next-ed")}, nil
+	}); err != nil {
+		t.Fatalf("Inbox re-enrollment after release: %v", err)
+	}
+}
+
+func TestInboxReleaseDropsRowForDeletingBuildersEnrollment(t *testing.T) {
+	s := preparedTestStore(t, nil)
+	ctx := t.Context()
+	const did, domain = "did:plc:deletingsharedaaaaaaaa", "shared.test"
+	if err := s.InsertMember(ctx, &Member{DID: did, Status: StatusActive}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ProvisionInboxDomain(ctx, did, domain, "inbox-claim", func() (DomainSigningKeys, error) {
+		return DomainSigningKeys{Selector: "inboxsel", RSA: []byte("rsa"), Ed: []byte("ed")}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.accountFixture().ExecContext(ctx, `INSERT INTO member_domains
+		(domain,did,api_key_hash,dkim_rsa_privkey,dkim_ed_privkey,dkim_selector,created_at,ownership_id,deletion_operation_id)
+		VALUES(?,?,?,x'',x'',?,?,?,?)`, domain, did, []byte("hash"), "builderssel", formatTime(time.Now()), "builders-claim", "remove"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReleaseInboxDomain(ctx, did, domain, "inbox-claim"); err != nil {
+		t.Fatal(err)
+	}
+	var rows int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM domain_mail_state WHERE domain=?`, domain).Scan(&rows); err != nil || rows != 0 {
+		t.Fatalf("released row count = %d, %v; want the deleting Builders row dropped", rows, err)
+	}
+}
+
+func TestInboxReleaseKeepsKeysForPendingBuildersEnrollment(t *testing.T) {
+	s := preparedTestStore(t, nil)
+	ctx := t.Context()
+	const did, domain = "did:plc:pendingreleaseaaaaaaaa", "shared.test"
+	if err := s.InsertMember(ctx, &Member{DID: did, Status: StatusActive}); err != nil {
+		t.Fatal(err)
+	}
+	inbox, err := s.ProvisionInboxDomain(ctx, did, domain, "inbox-claim", func() (DomainSigningKeys, error) {
+		return DomainSigningKeys{Selector: "inboxsel", RSA: []byte("rsa"), Ed: []byte("ed")}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := "builders-token"
+	digest := sha256.Sum256([]byte(token))
+	claim := hex.EncodeToString(digest[:])
+	if _, err := s.accountFixture().ExecContext(ctx, `INSERT INTO pending_enrollments(token,did,domain,created_at,expires_at) VALUES(?,?,?,?,?)`,
+		token, did, domain, formatTime(time.Now()), formatTime(time.Now().Add(time.Hour))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ProvisionDomain(ctx, did, domain, claim, func() (DomainSigningKeys, error) {
+		t.Fatal("replaced Inbox keys")
+		return DomainSigningKeys{}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReleaseInboxDomain(ctx, did, domain, "inbox-claim"); err != nil {
+		t.Fatal(err)
+	}
+	var ownership, inboxClaim string
+	if err := s.db.QueryRowContext(ctx, `SELECT ownership_id,inbox_claim_id FROM domain_mail_state WHERE domain=?`, domain).Scan(&ownership, &inboxClaim); err != nil || ownership != claim || inboxClaim != "" {
+		t.Fatalf("released row = %q %q, %v; want the pending Builders claim kept", ownership, inboxClaim, err)
+	}
+	// The in-flight Accounts commit lands and Builders resolves the same keys.
+	if _, err := s.accountFixture().ExecContext(ctx, `INSERT INTO member_domains
+		(domain,did,api_key_hash,dkim_rsa_privkey,dkim_ed_privkey,dkim_selector,created_at,ownership_id)
+		VALUES(?,?,?,x'',x'',?,?,?)`, domain, did, []byte("hash"), "builderssel", formatTime(time.Now()), claim); err != nil {
+		t.Fatal(err)
+	}
+	if builders, err := s.GetOwnedMemberDomain(ctx, did, domain); err != nil || builders == nil || !bytes.Equal(builders.DKIMRSAPriv, inbox.RSA) {
+		t.Fatalf("Builders keys after pending commit: %+v %v", builders, err)
+	}
+}
+
+func TestInboxReleaseHandsSharedKeysToBuilders(t *testing.T) {
+	s := preparedTestStore(t, nil)
+	ctx := t.Context()
+	const did, domain = "did:plc:sharedreleaseaaaaaaaaaa", "shared.test"
+	if err := s.InsertMember(ctx, &Member{DID: did, Status: StatusActive}); err != nil {
+		t.Fatal(err)
+	}
+	inbox, err := s.ProvisionInboxDomain(ctx, did, domain, "claim", func() (DomainSigningKeys, error) {
+		return DomainSigningKeys{Selector: "inboxsel", RSA: []byte("rsa"), Ed: []byte("ed")}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Builders enrolled while the signing row still belonged to the Inbox
+	// claim, as an older Relay left it.
+	if _, err := s.accountFixture().ExecContext(ctx, `INSERT INTO member_domains
+		(domain,did,api_key_hash,dkim_rsa_privkey,dkim_ed_privkey,dkim_selector,created_at,ownership_id)
+		VALUES(?,?,?,x'',x'',?,?,?)`, domain, did, []byte("hash"), "builderssel", formatTime(time.Now()), "builders-claim"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReleaseInboxDomain(ctx, did, domain, "claim"); err != nil {
+		t.Fatal(err)
+	}
+	var ownership, inboxClaim string
+	if err := s.db.QueryRowContext(ctx, `SELECT ownership_id,inbox_claim_id FROM domain_mail_state WHERE domain=?`, domain).Scan(&ownership, &inboxClaim); err != nil || ownership != "builders-claim" || inboxClaim != "" {
+		t.Fatalf("released shared row = %q %q, %v; want the Builders claim", ownership, inboxClaim, err)
+	}
+	builders, err := s.GetOwnedMemberDomain(ctx, did, domain)
+	if err != nil || builders == nil || !bytes.Equal(builders.DKIMRSAPriv, inbox.RSA) {
+		t.Fatalf("Builders keys lost: %+v %v", builders, err)
+	}
+}
+
 func TestInboxReleaseKeepsLaterClaim(t *testing.T) {
 	s := preparedTestStore(t, nil)
 	ctx := t.Context()
@@ -152,7 +393,7 @@ func TestInboxEnrollmentStopsDuringAccountErasure(t *testing.T) {
 }
 
 func TestInboxClaimsUpgradePreservesKeys(t *testing.T) {
-	s := newTempStore(t)
+	s := preparedTestStore(t, nil)
 	ctx := t.Context()
 	if _, err := s.db.Exec(`ALTER TABLE domain_mail_state DROP COLUMN inbox_claim_id;
  INSERT INTO domain_mail_state(domain,member_did,ownership_id,selector,dkim_rsa_privkey,dkim_ed_privkey) VALUES('only.test','did:plc:owner','inbox:claim','kept',X'01',X'02')`); err != nil {

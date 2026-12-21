@@ -40,8 +40,3 @@ func ResolveEntitlements(founding bool, plan string, memberHourly, memberDaily i
 	}
 	return e
 }
-
-// EntitlementsFor combines stored limits and founder grants without paid plans.
-func (a *API) EntitlementsFor(founding bool, plan string, memberHourly, memberDaily int) Entitlements {
-	return ResolveEntitlements(founding, plan, memberHourly, memberDaily)
-}

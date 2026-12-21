@@ -8,6 +8,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
 	"fmt"
@@ -22,6 +23,11 @@ type DKIMKeys struct {
 	Selector string
 	RSAPriv  *rsa.PrivateKey
 	EdPriv   ed25519.PrivateKey
+	stored   [2][sha256.Size]byte
+}
+
+func storedDKIMHashes(rsaPriv, edPriv []byte) [2][sha256.Size]byte {
+	return [2][sha256.Size]byte{sha256.Sum256(rsaPriv), sha256.Sum256(edPriv)}
 }
 
 // GenerateDKIMKeys generates a new dual DKIM keypair with the given base selector.
@@ -78,6 +84,7 @@ func DKIMKeysFromStored(selector string, rsaPriv, edPriv []byte) (*DKIMKeys, err
 		Selector: selector,
 		RSAPriv:  rsaKey,
 		EdPriv:   edKey,
+		stored:   storedDKIMHashes(rsaPriv, edPriv),
 	}, nil
 }
 

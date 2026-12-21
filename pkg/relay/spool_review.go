@@ -204,7 +204,7 @@ func (q *Queue) ResolveDeliveryReview(id int64, version, action string, before f
 			return ErrDeliveryReviewConflict
 		}
 	}
-	if action == "requeue" && q.maxSize > 0 && len(q.entries) >= q.maxSize {
+	if action == "requeue" && !q.hasCapacityLocked(1) {
 		return ErrDeliveryReviewQueueFull
 	}
 	if before != nil {
@@ -231,9 +231,7 @@ func (q *Queue) requeueLocked(entry *QueueEntry) error {
 			q.entries = q.entries[:previous]
 		}
 	}
-	if q.metrics != nil {
-		q.metrics.DeliveryQueueDepth.Set(float64(len(q.entries)))
-	}
+	q.updateDepthLocked()
 	if len(q.entries) > previous {
 		select {
 		case q.notify <- struct{}{}:

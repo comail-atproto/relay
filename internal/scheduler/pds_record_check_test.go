@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -146,7 +147,7 @@ func TestPDSRecordChecker_NegatesWhenRecordGone(t *testing.T) {
 		did + "|rkey1": recordNotFound(),
 	})
 
-	checker := NewPDSRecordChecker(mgr, s, plc.URL, pds.Client(), time.Hour, time.Millisecond)
+	checker := NewPDSRecordChecker(mgr, s, plc.URL, pds.Client(), nil, time.Hour, time.Millisecond)
 	if err := checker.RunOnce(ctx); err != nil {
 		t.Fatalf("RunOnce: %v", err)
 	}
@@ -179,6 +180,43 @@ func TestPDSRecordChecker_NegatesWhenRecordGone(t *testing.T) {
 	}
 }
 
+func TestPDSRecordChecker_KeepsReplacementDuringLookup(t *testing.T) {
+	ctx := t.Context()
+	mgr, s := newTestManager(t)
+	old := store.Attestation{
+		DID: "did:plc:recordgoneaaaaaaaaaaaaaa", Domain: "example.com", RKey: "example.com",
+		DKIMSelectors: []string{"oldr", "olde"},
+	}
+	if err := s.UpsertAttestation(ctx, &old); err != nil {
+		t.Fatal(err)
+	}
+	replacement := old
+	replacement.DKIMSelectors = []string{"newr", "newe"}
+	pds := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := s.UpsertAttestation(r.Context(), &replacement); err != nil {
+			t.Error(err)
+			http.Error(w, "fixture failed", http.StatusInternalServerError)
+			return
+		}
+		reply := recordNotFound()
+		w.WriteHeader(reply.status)
+		w.Write([]byte(reply.body))
+	}))
+	defer pds.Close()
+	resolve := func(context.Context, string) (string, error) { return pds.URL, nil }
+	checker := NewPDSRecordChecker(mgr, s, "", pds.Client(), resolve, time.Hour, time.Millisecond)
+	if err := checker.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := checker.Stats().ChecksGone; got != 1 {
+		t.Fatalf("ChecksGone = %d, want 1", got)
+	}
+	got, err := s.GetAttestation(ctx, old.DID, old.Domain)
+	if err != nil || got == nil || !slices.Equal(got.DKIMSelectors, replacement.DKIMSelectors) || !got.NextCheckAt.IsZero() {
+		t.Fatalf("replacement must survive and remain due: %+v, %v", got, err)
+	}
+}
+
 // TestPDSRecordChecker_KeepsWhenRecordPresent guards against false
 // positives: a record that still exists (HTTP 200) must leave both the
 // attestation row and the labels untouched.
@@ -196,7 +234,7 @@ func TestPDSRecordChecker_KeepsWhenRecordPresent(t *testing.T) {
 		did + "|rkey1": recordExists(),
 	})
 
-	checker := NewPDSRecordChecker(mgr, s, plc.URL, pds.Client(), time.Hour, time.Millisecond)
+	checker := NewPDSRecordChecker(mgr, s, plc.URL, pds.Client(), nil, time.Hour, time.Millisecond)
 	if err := checker.RunOnce(ctx); err != nil {
 		t.Fatalf("RunOnce: %v", err)
 	}
@@ -243,7 +281,7 @@ func TestPDSRecordChecker_MultiDomainKeepsLabelWhileOtherVerified(t *testing.T) 
 		did + "|rkeybeta":  recordExists(),
 	})
 
-	checker := NewPDSRecordChecker(mgr, s, plc.URL, pds.Client(), time.Hour, time.Millisecond)
+	checker := NewPDSRecordChecker(mgr, s, plc.URL, pds.Client(), nil, time.Hour, time.Millisecond)
 	if err := checker.RunOnce(ctx); err != nil {
 		t.Fatalf("RunOnce: %v", err)
 	}
@@ -279,7 +317,7 @@ func TestPDSRecordChecker_5xxIsErrorNotGone(t *testing.T) {
 		did + "|rkey1": {status: http.StatusServiceUnavailable, body: `{"error":"InternalServerError"}`},
 	})
 
-	checker := NewPDSRecordChecker(mgr, s, plc.URL, pds.Client(), time.Hour, time.Millisecond)
+	checker := NewPDSRecordChecker(mgr, s, plc.URL, pds.Client(), nil, time.Hour, time.Millisecond)
 	if err := checker.RunOnce(ctx); err != nil {
 		t.Fatalf("RunOnce should not fail on per-record error: %v", err)
 	}
@@ -323,7 +361,7 @@ func TestPDSRecordChecker_Other400IsErrorNotGone(t *testing.T) {
 		did + "|rkey1": {status: http.StatusBadRequest, body: `{"error":"InvalidRequest","message":"nope"}`},
 	})
 
-	checker := NewPDSRecordChecker(mgr, s, plc.URL, pds.Client(), time.Hour, time.Millisecond)
+	checker := NewPDSRecordChecker(mgr, s, plc.URL, pds.Client(), nil, time.Hour, time.Millisecond)
 	if err := checker.RunOnce(ctx); err != nil {
 		t.Fatalf("RunOnce: %v", err)
 	}
@@ -360,7 +398,7 @@ func TestPDSRecordChecker_PLCFailureIsError(t *testing.T) {
 	})
 	plcFixture.statuses = map[string]int{did: http.StatusInternalServerError}
 
-	checker := NewPDSRecordChecker(mgr, s, plc.URL, pds.Client(), time.Hour, time.Millisecond)
+	checker := NewPDSRecordChecker(mgr, s, plc.URL, pds.Client(), nil, time.Hour, time.Millisecond)
 	if err := checker.RunOnce(ctx); err != nil {
 		t.Fatalf("RunOnce: %v", err)
 	}
@@ -399,7 +437,7 @@ func TestPDSRecordChecker_SkipsDIDWeb(t *testing.T) {
 		did + "|rkey1": recordNotFound(),
 	})
 
-	checker := NewPDSRecordChecker(mgr, s, plc.URL, pds.Client(), time.Hour, time.Millisecond)
+	checker := NewPDSRecordChecker(mgr, s, plc.URL, pds.Client(), nil, time.Hour, time.Millisecond)
 	if err := checker.RunOnce(ctx); err != nil {
 		t.Fatalf("RunOnce: %v", err)
 	}
@@ -436,7 +474,7 @@ func TestPDSRecordChecker_SkipsEmptyRKey(t *testing.T) {
 
 	plcFixture, pdsFixture, plc, pds := newRecordCheckWorld(t, map[string]pdsRecordReply{})
 
-	checker := NewPDSRecordChecker(mgr, s, plc.URL, pds.Client(), time.Hour, time.Millisecond)
+	checker := NewPDSRecordChecker(mgr, s, plc.URL, pds.Client(), nil, time.Hour, time.Millisecond)
 	if err := checker.RunOnce(ctx); err != nil {
 		t.Fatalf("RunOnce: %v", err)
 	}
@@ -482,7 +520,7 @@ func TestPDSRecordChecker_RejectsNonHTTPSPDS(t *testing.T) {
 	plc := httptest.NewServer(plcFixture)
 	defer plc.Close()
 
-	checker := NewPDSRecordChecker(mgr, s, plc.URL, pds.Client(), time.Hour, time.Millisecond)
+	checker := NewPDSRecordChecker(mgr, s, plc.URL, pds.Client(), nil, time.Hour, time.Millisecond)
 	if err := checker.RunOnce(ctx); err != nil {
 		t.Fatalf("RunOnce: %v", err)
 	}

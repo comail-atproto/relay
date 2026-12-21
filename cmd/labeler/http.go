@@ -22,6 +22,7 @@ func newLabelerHandler(srv *server.Server, registry *prometheus.Registry, bootst
 	mux.Handle("/admin/bootstrap", bootstrap)
 	mux.Handle("/admin/reverify", reverify)
 	mux.Handle("/admin/revoke", revoke)
+	mux.Handle("/admin/revoke-domain", revoke)
 	mux.Handle("/admin/unrevoke", unrevoke)
 	mux.Handle("/metrics", promhttp.HandlerFor(registry, promhttp.HandlerOpts{}))
 	mux.HandleFunc("/version", buildinfo.Handler("labeler"))

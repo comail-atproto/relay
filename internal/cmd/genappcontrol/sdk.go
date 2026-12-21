@@ -203,7 +203,7 @@ func generateSDK(check bool) error {
 	if err := sdkWrite(filepath.Join(root, "operatorclient", "errors.gen.go"), errors, check); err != nil {
 		return err
 	}
-	types, err := sdkTypes(root, map[string][]string{"appcontrol": {"OperatorStore", "OperatorRuntime"}})
+	types, err := sdkTypes(root, map[string][]string{"appcontrol": {"OperatorStore", "OperatorRuntime", "OperatorWarmupRuntime"}})
 	if err != nil {
 		return err
 	}

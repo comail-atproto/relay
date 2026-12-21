@@ -25,7 +25,7 @@ func newTestForwarder(t *testing.T, result DeliveryResult) (*Forwarder, *capture
 	t.Helper()
 	srs := NewSRSRewriter([]byte("test-srs-key-32-bytes-long-00000"), "atmos.email")
 	cap := &captureDeliver{result: result}
-	f := NewForwarder(srs, "atmos.email")
+	f := NewForwarder(srs, "atmos.email", nil)
 	f.deliver = cap.deliver
 	return f, cap
 }

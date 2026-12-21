@@ -19,6 +19,7 @@ import (
 
 	"github.com/comail-atproto/comail-relay/pkg/featureflags"
 	"github.com/comail-atproto/comail-relay/pkg/relay"
+	"github.com/comail-atproto/comail-relay/pkg/relaystore"
 )
 
 // Environment values for RelayConfig.Environment.
@@ -29,14 +30,19 @@ const (
 
 // RelayConfig holds the relay-specific configuration.
 type RelayConfig struct {
-	InboxRecipientSocket      string   `json:"inboxRecipientSocket,omitempty"`
-	InboxRecipientTokenFile   string   `json:"inboxRecipientTokenFile,omitempty"`
-	InboxRecipientRouteDomain string   `json:"inboxRecipientRouteDomain,omitempty"`
-	InboxRecipientDomains     []string `json:"inboxRecipientDomains,omitempty"`
-	OperatorAppURL            string   `json:"operatorAppUrl,omitempty"`
+	SupportPolicies           []relaystore.SupportPolicy `json:"supportPolicies,omitempty"`
+	CreditBilling             *creditBillingConfig       `json:"creditBilling,omitempty"`
+	InboxRecipientSocket      string                     `json:"inboxRecipientSocket,omitempty"`
+	InboxRecipientTokenFile   string                     `json:"inboxRecipientTokenFile,omitempty"`
+	InboxRecipientRouteDomain string                     `json:"inboxRecipientRouteDomain,omitempty"`
+	InboxRecipientDomains     []string                   `json:"inboxRecipientDomains,omitempty"`
+	OperatorAppURL            string                     `json:"operatorAppUrl,omitempty"`
 	// Inbox alias-sender authority. Both empty keeps Relay to the exact Inbox mailbox.
 	InboxAliasSenderSocket    string `json:"inboxAliasSenderSocket,omitempty"`
 	InboxAliasSenderTokenFile string `json:"inboxAliasSenderTokenFile,omitempty"`
+	// Inbox local delivery authority. Both empty sends all mail over SMTP.
+	InboxLocalDeliverySocket    string `json:"inboxLocalDeliverySocket,omitempty"`
+	InboxLocalDeliveryTokenFile string `json:"inboxLocalDeliveryTokenFile,omitempty"`
 
 	InboxDomainSigningSocket      string `json:"inboxDomainSigningSocket,omitempty"`
 	InboxDomainSigningTokenFile   string `json:"inboxDomainSigningTokenFile,omitempty"`
@@ -435,6 +441,9 @@ type SentinelThresholdsConfig struct {
 	ListWashingYellow          float64 `json:"listWashingYellow,omitempty"`
 	ListWashingOrange          float64 `json:"listWashingOrange,omitempty"`
 	ListWashingRed             float64 `json:"listWashingRed,omitempty"`
+	TransactionalBypassYellow  float64 `json:"transactionalBypassYellow,omitempty"`
+	TransactionalBypassOrange  float64 `json:"transactionalBypassOrange,omitempty"`
+	TransactionalBypassRed     float64 `json:"transactionalBypassRed,omitempty"`
 }
 
 // StagingOAuthClient describes a single additional OAuth

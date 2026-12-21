@@ -15,7 +15,7 @@ type pdsAttemptHost interface {
 	recordResult(context.Context, pdsTarget, pdsClaim, []pdsOutcome) error
 }
 
-func runPDSAttemptWithPreparation(ctx context.Context, host pdsAttemptHost, actor string, claim pdsClaim, prepare func(context.Context) error, deliver func(context.Context, pdsState, []byte) ([]pdsOutcome, error)) ([]pdsOutcome, error) {
+func runPDSAttemptWithPreparation(ctx context.Context, host pdsAttemptHost, actor string, claim pdsClaim, beforeClaim, prepare func(context.Context) error, deliver func(context.Context, pdsState, []byte) ([]pdsOutcome, error)) ([]pdsOutcome, error) {
 	if host == nil || actor == "" || claim.OperationID == "" || claim.RequestDigest == "" || claim.Attempt == 0 || claim.Attempt > 5 || len(claim.Recipients) == 0 || len(claim.Recipients) > 100 || claim.ClaimToken != "" || deliver == nil {
 		return nil, errors.New("invalid PDS delivery request")
 	}
@@ -39,6 +39,12 @@ func runPDSAttemptWithPreparation(ctx context.Context, host pdsAttemptHost, acto
 	if target.RepoDID != actor || claim.TargetDigest == "" || claim.TargetDigest != pdsTargetDigest(target) {
 		return nil, errors.New("PDS submission actor mismatch")
 	}
+	if beforeClaim != nil {
+		if err := beforeClaim(ctx); err != nil {
+			return nil, err
+		}
+	}
+	claim.readAfterPreparation = prepare != nil
 	state, err := host.claim(ctx, target, claim)
 	if err != nil && ctx.Err() == nil {
 		state, err = host.claim(ctx, target, claim)
@@ -55,6 +61,8 @@ func runPDSAttemptWithPreparation(ctx context.Context, host pdsAttemptHost, acto
 	if preparationErr == nil {
 		raw, readErr = host.message(ctx, target, claim, state)
 	}
+	clear(state.message)
+	state.message = nil
 	var outcomes []pdsOutcome
 	var deliveryErr error
 	if preparationErr == nil && readErr == nil {

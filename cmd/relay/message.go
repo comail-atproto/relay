@@ -4,36 +4,11 @@ package main
 
 import (
 	"bufio"
-	"crypto/ed25519"
-	"crypto/rsa"
-	"crypto/x509"
 	"fmt"
 	"net/textproto"
 	"strings"
 	"time"
 )
-
-func deserializeDKIMKeys(rsaBytes, edBytes []byte) (*rsa.PrivateKey, ed25519.PrivateKey, error) {
-	rsaRaw, err := x509.ParsePKCS8PrivateKey(rsaBytes)
-	if err != nil {
-		return nil, nil, fmt.Errorf("parse RSA key: %w", err)
-	}
-	rsaKey, ok := rsaRaw.(*rsa.PrivateKey)
-	if !ok {
-		return nil, nil, fmt.Errorf("expected RSA key, got %T", rsaRaw)
-	}
-
-	edRaw, err := x509.ParsePKCS8PrivateKey(edBytes)
-	if err != nil {
-		return nil, nil, fmt.Errorf("parse Ed25519 key: %w", err)
-	}
-	edKey, ok := edRaw.(ed25519.PrivateKey)
-	if !ok {
-		return nil, nil, fmt.Errorf("expected Ed25519 key, got %T", edRaw)
-	}
-
-	return rsaKey, edKey, nil
-}
 
 // extractMessageID handles folded MIME headers and generates a fallback ID
 // when headers cannot be parsed or the ID is missing.
@@ -69,21 +44,6 @@ func extractSubjectAndBody(data []byte) (string, string) {
 		}
 	}
 	return subject, body.String()
-}
-
-// normalizeProviderUA bounds the complaints_total provider label.
-func normalizeProviderUA(ua string) string {
-	ua = strings.ToLower(ua)
-	switch {
-	case strings.Contains(ua, "google") || strings.Contains(ua, "gmail"):
-		return "gmail"
-	case strings.Contains(ua, "microsoft") || strings.Contains(ua, "outlook"):
-		return "microsoft"
-	case strings.Contains(ua, "yahoo"):
-		return "yahoo"
-	default:
-		return "other"
-	}
 }
 
 func recipientDomain(addr string) string {

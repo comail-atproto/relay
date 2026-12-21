@@ -83,3 +83,24 @@ func (s *Store) ClearRevoked(ctx context.Context, did string) error {
 	}
 	return nil
 }
+
+// ErrDomainRevoked identifies a replay of an attestation signed for a removed enrollment.
+var ErrDomainRevoked = errors.New("domain enrollment revoked")
+
+func (s *Store) RevokeDomain(ctx context.Context, did, domain, selector string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	selector = strings.ToLower(selector)
+	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO revoked_domain_selectors(did,domain,selector) VALUES(?,?,?)`, did, domain, selector); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `DELETE FROM attestations WHERE did=? AND domain=? COLLATE NOCASE AND EXISTS (
+		SELECT 1 FROM json_each(dkim_selectors) WHERE lower(value) IN (?,?,?))`, did, domain, selector, selector+"r", selector+"e")
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}

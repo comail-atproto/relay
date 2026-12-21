@@ -12,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/comail-atproto/comail-relay/pkg/featureflags"
 	"github.com/comail-atproto/comail-relay/pkg/loghash"
 	"github.com/comail-atproto/comail-relay/pkg/osprey"
 	"github.com/comail-atproto/comail-relay/pkg/relay"
@@ -195,7 +194,7 @@ func setupInboundServer(deps inboundDeps) inboundSetup {
 		log.Fatalf("load srs key: %v", err)
 	}
 	srsRewriter := relay.NewSRSRewriter(srsKey, cfg.Domain)
-	forwarder := relay.NewForwarder(srsRewriter, cfg.Domain)
+	forwarder := relay.NewForwarder(srsRewriter, cfg.Domain, store)
 	domainLookup := func(ctx context.Context, domain string) (string, bool) {
 		_, forwardTo, found, err := accounts.GetDomainInboundRouting(ctx, domain)
 		if err != nil || !found {
@@ -238,8 +237,9 @@ func setupInboundServer(deps inboundDeps) inboundSetup {
 		return err
 	})
 	inboundServer.SetApplicationBounceHandler(func(ctx context.Context, did string, report *relay.DSNReport) error {
-		if !featureflags.OnFor(ctx, featureflags.ApplicationBounces, did) {
-			return nil
+		enabled, _, err := relay.ApplicationBounceDecision(ctx, store, did)
+		if err != nil || !enabled {
+			return err
 		}
 		matched, err := store.RecordApplicationDSN(ctx, did, report.OriginalRecipient, report.OriginalMessageID, report.Status, report.DiagCode)
 		if err != nil {
@@ -369,7 +369,7 @@ func setupInboundServer(deps inboundDeps) inboundSetup {
 	log.Printf("inbound.dmarc.enabled: inbox=postmaster@%s", cfg.Domain)
 
 	inboundServer.SetFBL(func(ctx context.Context, memberDID, senderDomain, recipientDomain, feedbackType, providerUA string, arrival time.Time) {
-		provider := normalizeProviderUA(providerUA)
+		provider := relaystore.NormalizeComplaintProvider(providerUA)
 		metrics.ComplaintsTotal.WithLabelValues(feedbackType, provider).Inc()
 		ospreyEmitter.Emit(ctx, osprey.EventData{
 			EventType:       osprey.EventComplaintReceived,

@@ -5,12 +5,31 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"net/mail"
 	"strings"
+	"sync"
 
 	"github.com/comail-atproto/comail-relay/pkg/relay"
 	"github.com/comail-atproto/comail-relay/pkg/relaystore"
 )
+
+func (h *submissionHandler) checkInboxSendingPause(ctx context.Context, actor, domain string) error {
+	if actor == "" && !strings.EqualFold(domain, "comail.at") {
+		return nil
+	}
+	if h.store == nil {
+		return errors.New("inbox sending pause state unavailable")
+	}
+	paused, err := h.store.InboxSendingPaused(ctx, actor, domain)
+	if err != nil {
+		return fmt.Errorf("read Inbox sending pause: %w", err)
+	}
+	if paused {
+		return relay.ErrSendingPaused
+	}
+	return nil
+}
 
 // Resolve the signing keys from the configured domain owner. The authenticated
 // Inbox allocation and claimed PDS record independently identify the mailbox.
@@ -84,6 +103,9 @@ func (h *submissionHandler) authorizeInboxActor(ctx context.Context, actor strin
 		if relay.PolicyBlocksAccount(policy, relaystore.AccountClassStandard) {
 			return &memberSafetyPolicyError{reason: "osprey_policy_blocked"}
 		}
+		if policy.ComplaintReceived {
+			return &memberSafetyPolicyError{reason: "osprey_complaint_received"}
+		}
 	}
 	err = h.store.CheckInboxDeliverySender(ctx, actor)
 	if errors.Is(err, relaystore.ErrInboxSenderSuspended) {
@@ -92,11 +114,22 @@ func (h *submissionHandler) authorizeInboxActor(ctx context.Context, actor strin
 	return err
 }
 
+// Only synchronous PDS requests share a sender policy decision. Pauses, claims,
+// and all queued or retried releases still read current state.
+type pdsReleaseKey struct{}
+type pdsReleaseSender struct {
+	did, domain  string
+	inbox, alias bool
+}
+
 func (h *submissionHandler) releaseAuthorizer(memberSafetyPolicyCheck func(context.Context, string, string) error) relay.ReleaseAuthorizer {
 	return func(ctx context.Context, entry *relay.QueueEntry) error {
 		// Operator warmup uses the deployment sender allowlist rather than
 		// member domain authorization.
 		if strings.HasPrefix(entry.MemberDID, "did:operator:") {
+			if err := h.checkInboxSendingPause(ctx, "", entry.SenderDomain); err != nil {
+				return errors.Join(relay.ErrSendingPaused, err)
+			}
 			return nil
 		}
 		senderDomain := entry.SenderDomain
@@ -113,34 +146,50 @@ func (h *submissionHandler) releaseAuthorizer(memberSafetyPolicyCheck func(conte
 		if senderDomain == "" {
 			return &relay.ReleaseAuthorizationError{Temporary: true, Reason: "sender_domain_unavailable"}
 		}
-		var err error
+		var heldActor string
 		if entry.IsInboxPDS() {
-			// Only an alias that Inbox authorized for this submission may use
-			// a domain other than comail.at, and never comail.at itself.
-			if entry.IsInboxAlias() == (senderDomain == "comail.at") {
-				return &relay.ReleaseAuthorizationError{Reason: "invalid_inbox_domain"}
-			}
-			if entry.IsInboxAlias() {
-				// An alias is signed with the member's own domain keys, so the
-				// comail.at signing domain's state does not apply to it.
-				if h.inboxDomainSigning != nil {
-					err = h.authorizeInboxDomainRelease(ctx, entry)
-				} else {
-					err = h.authorizeInboxActor(ctx, entry.MemberDID)
-					if err == nil {
-						err = memberSafetyPolicyCheck(ctx, entry.MemberDID, senderDomain)
+			heldActor = entry.MemberDID
+		}
+		if err := h.checkInboxSendingPause(ctx, heldActor, senderDomain); err != nil {
+			return errors.Join(relay.ErrSendingPaused, err)
+		}
+		inbox, alias := entry.IsInboxPDS(), entry.IsInboxAlias()
+		if inbox && alias == (senderDomain == "comail.at") {
+			return &relay.ReleaseAuthorizationError{Reason: "invalid_inbox_domain"}
+		}
+		// A signing claim must match this specific signed message at release.
+		// Keep that check per entry, even when several entries use one claim.
+		var err error
+		if alias && h.inboxDomainSigning != nil {
+			err = h.authorizeInboxDomainRelease(ctx, entry)
+		} else {
+			check := func() error {
+				if inbox && !alias {
+					return h.authorizeInboxSender(ctx, entry.MemberDID)
+				}
+				if alias {
+					if err := h.authorizeInboxActor(ctx, entry.MemberDID); err != nil {
+						return err
 					}
 				}
-			} else {
-				err = h.authorizeInboxSender(ctx, entry.MemberDID)
+				return memberSafetyPolicyCheck(ctx, entry.MemberDID, senderDomain)
 			}
-		} else {
-			err = memberSafetyPolicyCheck(ctx, entry.MemberDID, senderDomain)
+			if checks, ok := ctx.Value(pdsReleaseKey{}).(*sync.Map); ok {
+				key := pdsReleaseSender{entry.MemberDID, senderDomain, inbox, alias}
+				once, _ := checks.LoadOrStore(key, sync.OnceValue(check))
+				check = once.(func() error)
+			}
+			err = check()
 		}
 		if err == nil {
 			return nil
 		}
 		var policyErr *memberSafetyPolicyError
+		if errors.As(err, &policyErr) && policyErr.reason == "osprey_complaint_received" {
+			// Hold queued mail like an operator pause: it goes out only if an
+			// operator clears the complaint label after review.
+			return errors.Join(relay.ErrSendingPaused, err)
+		}
 		if errors.As(err, &policyErr) {
 			return &relay.ReleaseAuthorizationError{Temporary: policyErr.temporary, Reason: policyErr.reason, Err: err}
 		}

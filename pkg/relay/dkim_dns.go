@@ -37,11 +37,13 @@ func (r *DKIMDNSResult) Healthy() bool {
 // private keys and compares them against live DNS. Used as a pre-flight
 // gate before warmup/send and as a health indicator on the domain page.
 func CheckDKIMDNS(ctx context.Context, domain string, keys *DKIMKeys) *DKIMDNSResult {
+	return checkDKIMDNS(ctx, domain, keys, keys.RSADNSRecord(), keys.EdDNSRecord())
+}
+
+func checkDKIMDNS(ctx context.Context, domain string, keys *DKIMKeys, expectedRSA, expectedEd string) *DKIMDNSResult {
 	result := &DKIMDNSResult{}
 
 	resolver := net.DefaultResolver
-	expectedRSA := keys.RSADNSRecord()
-	expectedEd := keys.EdDNSRecord()
 
 	rsaName := fmt.Sprintf("%s._domainkey.%s", keys.RSASelectorName(), domain)
 	edName := fmt.Sprintf("%s._domainkey.%s", keys.EdSelectorName(), domain)
@@ -82,21 +84,29 @@ func CheckDKIMDNS(ctx context.Context, domain string, keys *DKIMKeys) *DKIMDNSRe
 }
 
 type dkimCacheEntry struct {
-	healthy bool
-	detail  string
-	at      time.Time
+	selector  string
+	rsaRecord string
+	edRecord  string
+	healthy   bool
+	detail    string
+	at        time.Time
 }
 
 // DKIMDNSCache wraps CheckDKIMDNS with a per-domain TTL cache so the
-// send path doesn't hit DNS on every message.
+// send path doesn't hit DNS on every message with the same keys.
 type DKIMDNSCache struct {
-	ttl time.Duration
-	mu  sync.RWMutex
-	m   map[string]dkimCacheEntry
+	ttl     time.Duration
+	mu      sync.Mutex
+	m       map[string]dkimCacheEntry
+	pending map[string]*dkimCacheEntry
 }
 
 func NewDKIMDNSCache(ttl time.Duration) *DKIMDNSCache {
-	return &DKIMDNSCache{ttl: ttl, m: make(map[string]dkimCacheEntry)}
+	return &DKIMDNSCache{
+		ttl:     ttl,
+		m:       make(map[string]dkimCacheEntry),
+		pending: make(map[string]*dkimCacheEntry),
+	}
 }
 
 // Check returns (healthy, detail). On cache miss or expiry it does a
@@ -104,22 +114,22 @@ func NewDKIMDNSCache(ttl time.Duration) *DKIMDNSCache {
 // through (fail-open) so a transient resolver blip doesn't block all
 // sends — only a confirmed mismatch is a hard block.
 func (c *DKIMDNSCache) Check(ctx context.Context, domain string, keys *DKIMKeys) (bool, string) {
-	c.mu.RLock()
+	rsaRecord, edRecord := keys.RSADNSRecord(), keys.EdDNSRecord()
+	c.mu.Lock()
 	entry, ok := c.m[domain]
-	c.mu.RUnlock()
-	if ok && time.Since(entry.at) < c.ttl {
+	if ok && entry.selector == keys.Selector && entry.rsaRecord == rsaRecord && entry.edRecord == edRecord && time.Since(entry.at) < c.ttl {
+		c.mu.Unlock()
 		return entry.healthy, entry.detail
 	}
+	lookup := &dkimCacheEntry{selector: keys.Selector, rsaRecord: rsaRecord, edRecord: edRecord}
+	c.pending[domain] = lookup
+	c.mu.Unlock()
 
-	result := CheckDKIMDNS(ctx, domain, keys)
+	result := checkDKIMDNS(ctx, domain, keys, rsaRecord, edRecord)
 
-	if result.RSAError != "" && !result.RSAMatch && result.EdError != "" && !result.EdMatch {
-		if !result.RSAMissing && !result.EdMissing && isLookupFailure(result.RSAError) && isLookupFailure(result.EdError) {
-			return true, ""
-		}
-	}
-
-	healthy := result.Healthy()
+	temporaryFailure := !result.RSAMatch && !result.EdMatch && !result.RSAMissing && !result.EdMissing &&
+		isLookupFailure(result.RSAError) && isLookupFailure(result.EdError)
+	healthy := result.Healthy() || temporaryFailure
 	var detail string
 	if !healthy {
 		var parts []string
@@ -133,16 +143,24 @@ func (c *DKIMDNSCache) Check(ctx context.Context, domain string, keys *DKIMKeys)
 	}
 
 	c.mu.Lock()
-	c.m[domain] = dkimCacheEntry{healthy: healthy, detail: detail, at: time.Now()}
+	// Only the latest lookup can fill the cache. Invalidate clears its slot.
+	if c.pending[domain] == lookup {
+		delete(c.pending, domain)
+		if ctx.Err() == nil && !temporaryFailure {
+			lookup.healthy, lookup.detail, lookup.at = healthy, detail, time.Now()
+			c.m[domain] = *lookup
+		}
+	}
 	c.mu.Unlock()
 	return healthy, detail
 }
 
 // Invalidate removes a domain from the cache, forcing the next Check
-// to do a live lookup. Called after key rotation or re-enrollment.
+// to do a live lookup.
 func (c *DKIMDNSCache) Invalidate(domain string) {
 	c.mu.Lock()
 	delete(c.m, domain)
+	delete(c.pending, domain)
 	c.mu.Unlock()
 }
 

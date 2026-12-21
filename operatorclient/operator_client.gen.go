@@ -170,6 +170,11 @@ func (c *OperatorClient) GetMemberMailState(ctx context.Context, did string) (*M
 	err := c.wire.callValues(ctx, "GetMemberMailState", []any{did}, &result0)
 	return result0, err
 }
+func (c *OperatorClient) ListPausedSendingDomains(ctx context.Context, after string) (PausedSendingDomainsPage, error) {
+	var result0 PausedSendingDomainsPage
+	err := c.wire.callValues(ctx, "ListPausedSendingDomains", []any{after}, &result0)
+	return result0, err
+}
 func (c *OperatorClient) GetProviderDeliveryHold(ctx context.Context, id int64) (ProviderDeliveryHold, error) {
 	var result0 ProviderDeliveryHold
 	err := c.wire.callValues(ctx, "GetProviderDeliveryHold", []any{id}, &result0)

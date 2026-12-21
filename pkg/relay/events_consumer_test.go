@@ -336,6 +336,103 @@ func TestConsumerDoesNotLoadMemberPolicyForUnrelatedEvent(t *testing.T) {
 	}
 }
 
+type policyTestTransport func(*http.Request) (*http.Response, error)
+
+func (f policyTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestConsumerProjectsContentSprayAndComplaintApplyAndClear(t *testing.T) {
+	for _, label := range []string{"content_spray_extreme", "complaint_received"} {
+		for _, class := range []string{relaystore.AccountClassStandard, relaystore.AccountClassEnterprise} {
+			t.Run(label+"/"+class, func(t *testing.T) {
+				store := newMemStore(t)
+				const did = "did:plc:newpolicy"
+				if err := relaystoretest.InsertMember(t.Context(), store, &relaystore.Member{
+					DID: did, Status: relaystore.StatusActive, AccountClass: class,
+					CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+				}); err != nil {
+					t.Fatal(err)
+				}
+				var active atomic.Bool
+				client := &http.Client{Transport: policyTestTransport(func(*http.Request) (*http.Response, error) {
+					body := `{"labels":{}}`
+					if active.Load() {
+						body = fmt.Sprintf(`{"labels":{%q:{"status":1}}}`, label)
+					}
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+				})}
+				enforcer := NewOspreyEnforcer("http://osprey.invalid", client)
+				if _, err := enforcer.GetPolicy(t.Context(), did); err != nil {
+					t.Fatal(err)
+				}
+				recorder := &recordingPolicyTransitionNotifier{}
+				consumer := newOspreyEventConsumerWithReader(&fakeReader{}, store,
+					WithPolicyMutationProjector(enforcer), WithPolicyTransitionNotifier(recorder))
+				for i, status := range []int{1, 0} {
+					active.Store(status == 1)
+					msg := kafka.Message{Offset: int64(i + 1), Value: []byte(fmt.Sprintf(
+						`{"__action_id":%d,"__timestamp":"2026-12-01T12:00:00Z","__entity_label_mutations":["SenderDID/%s/%d"],"ActionName":"relay_attempt","SenderDID":%q}`,
+						i+1, label, status, did))}
+					if _, err := consumer.processMessage(t.Context(), msg); err != nil {
+						t.Fatal(err)
+					}
+					entry := enforcer.cache[did]
+					_, applied := entry.activeLabels[label]
+					if applied != (status == 1) || (status == 1 && entry.complete) {
+						t.Fatalf("mutation did not update and invalidate the cache: %+v", entry)
+					}
+					policy, err := enforcer.GetPolicy(t.Context(), did)
+					if err != nil {
+						t.Fatal(err)
+					}
+					wantBlocked := status == 1 && label == "content_spray_extreme" && class != relaystore.AccountClassEnterprise
+					if PolicyBlocksAccount(policy, class) != wantBlocked {
+						t.Fatalf("policy after status %d = %+v, want blocked=%v", status, policy, wantBlocked)
+					}
+					if label == "complaint_received" && policy.ComplaintReceived != (status == 1) {
+						t.Fatalf("Inbox complaint policy after status %d = %+v", status, policy)
+					}
+					if len(recorder.transitions) != i+1 {
+						t.Fatalf("transitions = %+v, want apply and clear", recorder.transitions)
+					}
+					got := recorder.transitions[i]
+					if got.Label != label || got.Active != (status == 1) || got.SendingBlocked != wantBlocked || !got.PolicyStateKnown {
+						t.Fatalf("transition = %+v, want blocked=%v", got, wantBlocked)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestConsumerProjectsInboxPolicyWithoutBuildersAccount(t *testing.T) {
+	for _, label := range []string{"content_spray_extreme", "complaint_received"} {
+		t.Run(label, func(t *testing.T) {
+			store := newMemStore(t)
+			const did = "did:plc:inboxonly"
+			enforcer := NewOspreyEnforcer("http://unused.invalid", nil)
+			enforcer.cache[did] = &ospreyEntry{activeLabels: map[string]struct{}{}, fetchedAt: time.Now(), complete: true}
+			recorder := &recordingPolicyTransitionNotifier{}
+			consumer := newOspreyEventConsumerWithReader(&fakeReader{}, store, WithPolicyMutationProjector(enforcer), WithPolicyTransitionNotifier(recorder))
+			for i, status := range []int{1, 0} {
+				msg := kafka.Message{Offset: int64(i + 1), Value: []byte(fmt.Sprintf(
+					`{"__action_id":%d,"__timestamp":"2026-12-01T12:00:00Z","__entity_label_mutations":["SenderDID/%s/%d"],"ActionName":"relay_attempt","SenderDID":%q,"SenderDomain":"comail.at"}`,
+					i+1, label, status, did))}
+				if _, err := consumer.processMessage(t.Context(), msg); err != nil {
+					t.Fatal(err)
+				}
+				entry := enforcer.cache[did]
+				_, active := entry.activeLabels[label]
+				if active != (status == 1) || entry.complete {
+					t.Fatalf("Inbox mutation did not update and invalidate the cache: %+v", entry)
+				}
+			}
+			if len(recorder.transitions) != 0 {
+				t.Fatalf("Inbox-only sender got Builders webhooks: %+v", recorder.transitions)
+			}
+		})
+	}
+}
+
 func TestConsumerAppliesEnterpriseDomainSprayExceptionToPolicyTransition(t *testing.T) {
 	store := newMemStore(t)
 	const did = "did:plc:enterpriseaaaaaaaaaaaaaa"

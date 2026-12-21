@@ -1,19 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-// Package buildinfo exposes the build's semantic version, commit SHA,
-// and build timestamp.
+// Package buildinfo reports the release version and, when available, the
+// commit SHA and build time. Use the version to identify a release.
 //
 // Commit and BuildDate resolution order (most to least specific):
 //
 //  1. A valid COMAIL_RELEASE_IDENTITY captured at process startup.
-//  2. The live Comin receipt in /var/lib/comail-buildinfo/receipt.json.
+//  2. The current Comin deployment record at /var/lib/comail-buildinfo/receipt.json.
 //  3. Legacy COMAIL_COMMIT / COMAIL_BUILD_DATE environment values.
 //  4. Linker-injected values.
 //  5. Compile-time defaults below — "go run" in dev shows a clear
 //     "0.0.0-dev" so dev builds never masquerade as a release.
 //
-// Version is independent: COMAIL_VERSION may override the linker-injected
-// semantic version, but a deployment receipt never changes it.
+// COMAIL_VERSION can override the version set at link time. Comin supplies
+// the deployed commit and build time only.
 package buildinfo
 
 import (
@@ -60,11 +60,6 @@ type Info struct {
 	SourceNAR    string `json:"source_nar,omitempty"`
 }
 
-// VersionOnly returns "v<version>" without the commit hash.
-func VersionOnly() string {
-	return "v" + strings.TrimSpace(Version)
-}
-
 // Short returns "v<version> · <short-sha>" when a commit is known, or
 // just "v<version>" otherwise. Used for log lines and footer chrome.
 func Short() string {
@@ -80,8 +75,8 @@ func Short() string {
 }
 
 // Handler returns an http.HandlerFunc that serves the version manifest as
-// JSON. A Comin receipt can become visible after activation when the process
-// has no app release identity; app release identity remains startup-fixed.
+// JSON. The process takes its app release identity at startup. Without it,
+// the handler can read the Comin deployment record after activation.
 func Handler(service string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		// The console preview and docs are served from dedicated Comail

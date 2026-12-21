@@ -6,9 +6,11 @@ package admincontrol
 
 import (
 	"context"
+	"errors"
 
 	"github.com/comail-atproto/comail-relay/pkg/admin"
 	"github.com/comail-atproto/comail-relay/pkg/appcontrol"
+	didpkg "github.com/comail-atproto/comail-relay/pkg/did"
 	"github.com/comail-atproto/comail-relay/pkg/featureflags"
 	"github.com/comail-atproto/comail-relay/pkg/relay"
 	"github.com/comail-atproto/comail-relay/pkg/relaystore"
@@ -16,15 +18,19 @@ import (
 )
 
 type RuntimeOptions struct {
-	Store         *relaystore.Store
-	API           *admin.API
-	Queue         *relay.Queue
-	Labels        *relay.LabelChecker
-	Warmup        *relay.WarmupSender
-	WarmupDomains []string
-	Warmer        *relay.OwnedDomainsWarmer
-	Flags         appcontrol.OperatorFlags
-	Sentinel      *sentinel.Engine
+	Store             *relaystore.Store
+	API               *admin.API
+	Queue             *relay.Queue
+	Labels            *relay.LabelChecker
+	Warmup            *relay.WarmupSender
+	WarmupDomains     []string
+	Warmer            *relay.OwnedDomainsWarmer
+	Flags             appcontrol.OperatorFlags
+	Sentinel          *sentinel.Engine
+	Osprey            *relay.OspreyEnforcer
+	OspreyReviewToken string
+	OspreyPolicy      func(context.Context, string) (*relay.LabelPolicy, error)
+	SendingGates      func(context.Context, string, *relay.LabelPolicy) (map[string][]appcontrol.SendingGate, error)
 }
 
 type Runtime struct {
@@ -32,6 +38,7 @@ type Runtime struct {
 }
 
 var _ appcontrol.OperatorRuntime = (*Runtime)(nil)
+var _ appcontrol.OperatorWarmupRuntime = (*Runtime)(nil)
 
 func NewRuntime(options RuntimeOptions) *Runtime { return &Runtime{options: options} }
 
@@ -89,6 +96,34 @@ func (r *Runtime) SendWarmup(ctx context.Context, did string) (*relay.WarmupResu
 		return nil, appcontrol.ErrUnavailable
 	}
 	return r.options.API.SendWarmup(ctx, did)
+}
+
+func (r *Runtime) ListMemberWarmupDomains(ctx context.Context, did string) ([]string, error) {
+	if !didpkg.Valid(did) {
+		return nil, appcontrol.ErrInvalid
+	}
+	if r.options.Warmup == nil {
+		return nil, appcontrol.ErrUnsupported
+	}
+	return r.options.Warmup.ListMemberWarmupDomains(ctx, did)
+}
+
+func (r *Runtime) SendWarmupForDomain(ctx context.Context, did, domain string) (*relay.WarmupResult, error) {
+	if !didpkg.Valid(did) {
+		return nil, appcontrol.ErrInvalid
+	}
+	if r.options.Warmup == nil {
+		return nil, appcontrol.ErrUnsupported
+	}
+	result, err := r.options.Warmup.SendBatchForDomain(ctx, did, domain)
+	switch {
+	case errors.Is(err, relay.ErrWarmupDomainNotOwned):
+		return nil, appcontrol.ErrForbidden
+	case errors.Is(err, relay.ErrWarmupDomainIneligible):
+		return nil, appcontrol.ErrConflict
+	default:
+		return result, err
+	}
 }
 
 func (r *Runtime) SendOperatorBatch(ctx context.Context) (*relay.WarmupResult, error) {

@@ -36,12 +36,8 @@ type PDSRecordChecker struct {
 	manager *label.Manager
 	store   *store.Store
 
-	// plcClient talks to the trusted PLC directory; pdsClient talks to
-	// whatever endpoint the DID document advertises and must be
-	// SSRF-guarded by the caller.
-	plcClient *http.Client
-	pdsClient *http.Client
-	plcURL    string
+	pdsClient  *http.Client
+	resolvePDS func(context.Context, string) (string, error)
 
 	interval time.Duration
 	delay    time.Duration
@@ -71,15 +67,21 @@ type PDSRecordStats struct {
 // an SSRF-guarded client (ssrfguard.NewClient). interval is the full-pass
 // cadence, and requestDelay is the fair-use gap between network checks within
 // a pass.
-func NewPDSRecordChecker(manager *label.Manager, st *store.Store, plcURL string, pdsClient *http.Client, interval, requestDelay time.Duration) *PDSRecordChecker {
+func NewPDSRecordChecker(manager *label.Manager, st *store.Store, plcURL string, pdsClient *http.Client, resolvePDS func(context.Context, string) (string, error), interval, requestDelay time.Duration) *PDSRecordChecker {
+	if resolvePDS == nil {
+		plcClient := &http.Client{Timeout: 30 * time.Second}
+		plcURL = strings.TrimRight(plcURL, "/")
+		resolvePDS = func(ctx context.Context, did string) (string, error) {
+			return resolvePDSEndpoint(ctx, plcClient, plcURL, did)
+		}
+	}
 	return &PDSRecordChecker{
-		manager:   manager,
-		store:     st,
-		plcClient: &http.Client{Timeout: 30 * time.Second},
-		pdsClient: pdsClient,
-		plcURL:    strings.TrimRight(plcURL, "/"),
-		interval:  interval,
-		delay:     requestDelay,
+		manager:    manager,
+		store:      st,
+		pdsClient:  pdsClient,
+		resolvePDS: resolvePDS,
+		interval:   interval,
+		delay:      requestDelay,
 	}
 }
 
@@ -138,7 +140,7 @@ func (p *PDSRecordChecker) RunOnce(ctx context.Context) error {
 
 		res, ok := pdsByDID[att.DID]
 		if !ok {
-			url, rerr := resolvePDSEndpoint(ctx, p.plcClient, p.plcURL, att.DID)
+			url, rerr := p.resolvePDS(ctx, att.DID)
 			if rerr == nil {
 				rerr = validateHTTPSURL(url)
 			}
@@ -157,9 +159,9 @@ func (p *PDSRecordChecker) RunOnce(ctx context.Context) error {
 				log.Printf("pds-recheck: check did_hash=%s/%s: %v", loghash.ForLog(att.DID), att.Domain, cerr)
 			case status == recordGone:
 				p.checksGone.Add(1)
-				log.Printf("pds-recheck: record gone for did_hash=%s/%s (rkey=%s) — dropping attestation and reconciling labels",
+				log.Printf("pds-recheck: record gone for did_hash=%s/%s (rkey=%s)",
 					loghash.ForLog(att.DID), att.Domain, att.RKey)
-				if derr := p.dropAttestation(ctx, att); derr != nil {
+				if derr := p.manager.RemoveCheckedAttestation(ctx, att); derr != nil {
 					log.Printf("pds-recheck: drop did_hash=%s/%s: %v", loghash.ForLog(att.DID), att.Domain, derr)
 				}
 			default:
@@ -176,19 +178,6 @@ func (p *PDSRecordChecker) RunOnce(ctx context.Context) error {
 	}
 
 	return nil
-}
-
-// dropAttestation removes the stale attestation row and reconciles the
-// DID's labels — exactly the path a jetstream delete event for the same
-// record takes (cmd/labeler handleAttestation, "delete" case). The
-// desired-vs-active diff in ReconcileLabels negates the labels only when
-// no remaining verified attestation supports them, so multi-domain
-// members keep their label while another domain is still attested.
-func (p *PDSRecordChecker) dropAttestation(ctx context.Context, att *store.Attestation) error {
-	if err := p.store.DeleteAttestationByRKey(ctx, att.DID, att.RKey); err != nil {
-		return fmt.Errorf("delete attestation: %w", err)
-	}
-	return p.manager.ReconcileLabels(ctx, att.DID)
 }
 
 type recordStatus int

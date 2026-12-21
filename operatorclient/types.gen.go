@@ -103,10 +103,22 @@ type DeliveryHealth struct {
 	OldestPendingMemberAt time.Time
 }
 type DomainMailState struct {
+	Ready           bool      `json:"-"`
+	PauseRecorded   bool      `json:"-"`
+	PausedAt        time.Time `json:"-"`
+	PauseReason     string    `json:"-"`
 	LastUsedAt      time.Time
 	WarmingPhase    string
 	WarmStartAt     time.Time
 	WarmingOverride string
+}
+type DomainSendingHealth struct {
+	CanSend, PauseRecorded bool
+	PausedAt               time.Time
+	PauseReason            string
+	Gates                  []SendingGate
+	Activity               SendingActivity
+	Notifications          []HealthNotification
 }
 type FlagAuditEntry struct {
 	Timestamp  time.Time `json:"ts"`
@@ -140,6 +152,10 @@ type FlagsState struct {
 	Audit      []FlagAuditEntry
 	AuditError string
 }
+type HealthNotification struct {
+	Event, Status string
+	At            time.Time
+}
 type InboundMessage struct {
 	ID             int64
 	ReceivedAt     time.Time
@@ -154,6 +170,10 @@ type InboundMessage struct {
 	RawHeaders     string
 	PayloadSummary string
 	Disposition    string
+}
+type InboxSendingPause struct {
+	Paused    bool
+	ChangedAt time.Time
 }
 type LabelWithStatus struct {
 	Val string
@@ -197,6 +217,18 @@ type MemberReviewNote struct {
 	Note       string
 	ReviewedAt time.Time
 }
+type MemberSendingHealth struct {
+	Status, AccountClass string
+	Gates                []SendingGate
+	Domains              map[string]DomainSendingHealth
+	SentinelTier         string
+	Alerts               []SentinelAlert
+}
+type MemberSupport struct {
+	Tier                  string `json:"tier"`
+	URL                   string `json:"url,omitempty"`
+	ResponseTargetMinutes int    `json:"response_target_minutes,omitempty"`
+}
 type Notification struct {
 	ID            int64
 	Kind          string
@@ -233,6 +265,16 @@ type OperatorRuntime interface {
 
 	ReviewSentinelAlert(ctx context.Context, did string, alertID int64, reason, actor string) (SentinelReviewResult, error)
 
+	ListSupportPolicies(ctx context.Context) ([]SupportPolicy, error)
+
+	AssignSupportTier(ctx context.Context, did, tier, reason, actor string) error
+
+	GetSenderSupport(ctx context.Context, did string) (MemberSupport, error)
+
+	GetOspreyReview(ctx context.Context, did string) (OspreyReviewSnapshot, error)
+
+	ReviewOspreyLabel(ctx context.Context, did, label, revision, reason, actor string) (bool, error)
+
 	GetFlagDefinitions(ctx context.Context) ([]FlagDefinition, error)
 	GetFlagsState(ctx context.Context) (FlagsState, error)
 	ApplyFlagOverride(ctx context.Context, input FlagOverrideRequest, actor string) (FlagMutationResult, error)
@@ -247,6 +289,14 @@ type OperatorRuntime interface {
 	WarmupStatus(ctx context.Context) (WarmupRuntimeStatus, error)
 	SetWarmupPaused(ctx context.Context, paused bool) error
 	FireTestPage(ctx context.Context) (string, error)
+
+	GetInboxSendingPause(ctx context.Context, did string) (InboxSendingPause, error)
+
+	SetInboxSendingPause(ctx context.Context, did string, paused bool, reason, actor string) (InboxSendingPause, error)
+
+	GetMemberSendingHealth(ctx context.Context, did string) (*MemberSendingHealth, error)
+
+	UnpauseSendingDomain(ctx context.Context, did, domain string, pausedAt time.Time, previousReason, reason, actor string) error
 }
 type OperatorStore interface {
 	GetSentinelProfile(ctx context.Context, did string) (*SentinelProfile, error)
@@ -280,6 +330,8 @@ type OperatorStore interface {
 	GetDMARCReport(ctx context.Context, id int64) (*DMARCReportRow, error)
 	GetInboundMessage(ctx context.Context, id int64) (*InboundMessage, error)
 	GetMemberMailState(ctx context.Context, did string) (*MemberMailState, error)
+
+	ListPausedSendingDomains(ctx context.Context, after string) (PausedSendingDomainsPage, error)
 	GetProviderDeliveryHold(ctx context.Context, id int64) (ProviderDeliveryHold, error)
 	GrantProviderDeliveryProbe(ctx context.Context, id int64) (bool, error)
 	InsertMemberReviewNote(ctx context.Context, n *MemberReviewNote) (int64, error)
@@ -320,6 +372,10 @@ type OperatorWarmupDomainStat struct {
 	Bounced  int64
 	LastSend time.Time
 }
+type OperatorWarmupRuntime interface {
+	ListMemberWarmupDomains(ctx context.Context, did string) ([]string, error)
+	SendWarmupForDomain(ctx context.Context, did, domain string) (*WarmupResult, error)
+}
 type OperatorWarmupSend struct {
 	ID              int64
 	MessageID       string
@@ -339,11 +395,28 @@ type OperatorWarmupSend struct {
 
 	SenderDID string
 }
+type OspreyLabelDetail struct {
+	Name, Reason, StartedAt, ExpiresAt, RecoveryMode string
+}
+type OspreyReviewSnapshot struct {
+	Revision      string
+	ActiveLabels  []string
+	ReviewEnabled bool
+	Details       []OspreyLabelDetail
+}
 type Override struct {
 	Value     *bool     `json:"value,omitempty"`
 	Rollout   *int      `json:"rollout,omitempty"`
 	DIDs      []string  `json:"dids,omitempty"`
 	ExpiresAt time.Time `json:"expires_at,omitempty"`
+}
+type PausedSendingDomain struct {
+	DID, Domain string
+	PausedAt    time.Time
+}
+type PausedSendingDomainsPage struct {
+	Domains []PausedSendingDomain
+	Next    string
 }
 type ProviderDeliveryHold struct {
 	ID                int64
@@ -408,6 +481,16 @@ type RolloutInfo struct {
 	AllowlistCount int      `json:"allowlist_count"`
 	AllowlistDIDs  []string `json:"allowlist_dids,omitempty"`
 }
+type SendingActivity struct {
+	Accepted, Bounced, Complained int64
+	LastAt                        time.Time
+	LastOutcome, LastReason       string
+}
+type SendingGate struct {
+	Code, Explanation, Source string
+	Blocks                    bool
+	Since                     time.Time
+}
 type SentinelAlert struct {
 	ID             int64
 	MemberDID      string
@@ -461,19 +544,21 @@ type SentinelOverride struct {
 	ExpiresAt     time.Time
 }
 type SentinelProfile struct {
-	MemberDID                string
-	EMAHourlyVolume          float64
-	EMABounceRate            float64
-	EMAComplaintRate         float64
-	EMARecipientEntropy      float64
-	EMASendHourEntropy       float64
-	WindowStart              time.Time
-	WindowSends              int64
-	WindowBounces            int64
-	WindowComplaints         int64
-	WindowUniqueFingerprints int64
-	WindowTotalFingerprints  int64
-	CompletedWindows         int64
+	MemberDID           string
+	EMAHourlyVolume     float64
+	EMABounceRate       float64
+	EMAComplaintRate    float64
+	EMARecipientEntropy float64
+	EMASendHourEntropy  float64
+	WindowStart         time.Time
+	WindowSends         int64
+	WindowBounces       int64
+	WindowComplaints    int64
+
+	WindowSuppressionBypasses int64
+	WindowUniqueFingerprints  int64
+	WindowTotalFingerprints   int64
+	CompletedWindows          int64
 
 	CleanWindows  int64
 	Tier          string
@@ -503,6 +588,12 @@ type Stats struct {
 	Domains  int64
 	Messages int64
 	Bounces  int64
+}
+type SupportPolicy struct {
+	Tier                  string `json:"tier"`
+	URL                   string `json:"url,omitempty"`
+	ResponseTargetMinutes int    `json:"responseTargetMinutes,omitempty"`
+	EscalationChannel     string `json:"escalationChannel,omitempty"`
 }
 type Suppression struct {
 	MemberDID     string

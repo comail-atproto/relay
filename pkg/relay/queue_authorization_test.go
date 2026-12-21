@@ -109,3 +109,48 @@ func TestQueueReauthorizesEveryRetryBeforeOpeningAnotherMXConnection(t *testing.
 		t.Fatalf("terminal status = %q, want authorization_blocked", terminal.Status)
 	}
 }
+
+func TestQueueKeepsPausedSenderMailInSpoolUntilResume(t *testing.T) {
+	spool := NewSpool(t.TempDir())
+	paused := true
+	deliverCalls, terminalResults := 0, 0
+	cfg := QueueConfig{
+		MaxRetries: 1,
+		ReleaseAuthorizer: func(context.Context, *QueueEntry) error {
+			if paused {
+				return ErrSendingPaused
+			}
+			return nil
+		},
+		DeliverFunc: func(_ context.Context, entry *QueueEntry, _ string) DeliveryResult {
+			deliverCalls++
+			return DeliveryResult{EntryID: entry.ID, Status: "sent"}
+		},
+	}
+	newQueue := func() *Queue {
+		q := NewQueue(func(DeliveryResult) { terminalResults++ }, cfg)
+		q.SetSpool(spool)
+		return q
+	}
+	q := newQueue()
+	entry := &QueueEntry{ID: 10, MemberDID: "did:plc:member", SenderDomain: "comail.at",
+		To: NewRecipientFromEmail("person@recipient.example")}
+	if err := q.Enqueue(entry); err != nil {
+		t.Fatal(err)
+	}
+
+	q.processReady(t.Context())
+	if deliverCalls != 0 || terminalResults != 0 || q.Depth() != 1 || entry.Attempts != 0 {
+		t.Fatalf("paused delivery moved mail: calls=%d terminal=%d depth=%d attempts=%d", deliverCalls, terminalResults, q.Depth(), entry.Attempts)
+	}
+
+	restarted := newQueue()
+	if loaded, err := restarted.LoadSpool(); err != nil || loaded != 1 {
+		t.Fatalf("paused mail was not recoverable after restart: loaded=%d err=%v", loaded, err)
+	}
+	paused = false
+	restarted.processReady(t.Context())
+	if deliverCalls != 1 || terminalResults != 1 || restarted.Depth() != 0 {
+		t.Fatalf("resumed delivery: calls=%d terminal=%d depth=%d", deliverCalls, terminalResults, restarted.Depth())
+	}
+}

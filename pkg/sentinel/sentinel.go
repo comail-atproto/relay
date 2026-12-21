@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"log"
 	"log/slog"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -491,6 +492,9 @@ func (e *Engine) evaluateAndMaybeRotate(ctx context.Context, p relaystore.Sentin
 	if _, err := e.PersistFires(ctx, p.MemberDID, fires, now); err != nil {
 		return false, fmt.Errorf("persist fires: %w", err)
 	}
+	fires = slices.DeleteFunc(fires, func(f RuleResult) bool {
+		return f.RuleName == relaystore.SentinelRuleTransactionalBypass
+	})
 
 	atRotation := shouldRotate(p, now, e.cfg.WindowDuration)
 	if !atRotation {
@@ -511,9 +515,9 @@ func (e *Engine) evaluateAndMaybeRotate(ctx context.Context, p relaystore.Sentin
 
 	// Rotation path — recompute EMAs and decide clean_windows /
 	// de-escalation. Whether the just-completed window was clean
-	// depends on the alerts table, not just this tick's fires:
+	// depends on tier alerts already persisted in the window:
 	// a rule may have fired earlier in the window and stopped.
-	windowAlertCount, err := e.store.CountActiveSentinelAlertsForMemberSince(ctx, p.MemberDID, p.WindowStart)
+	windowAlertCount, err := e.store.CountActiveSentinelTierAlertsSince(ctx, p.MemberDID, p.WindowStart)
 	if err != nil {
 		return false, fmt.Errorf("count window alerts: %w", err)
 	}
@@ -756,12 +760,9 @@ func (e *Engine) rotate(ctx context.Context, p relaystore.SentinelProfile, now t
 		}
 		// Fresh tier starts with zero clean windows.
 		newClean = 0
-		// Reaching green means every active alert describes behaviour
-		// the engine no longer considers anomalous; clear them so the
-		// admin alert list reflects the fresh tier. Best-effort —
-		// alert-list staleness shouldn't fail the rotation.
+		// Best-effort cleanup of alerts tied to the recovered tier.
 		if decision.NewTier == TierGreen {
-			if n, err := e.store.ResolveAllActiveSentinelAlertsForMember(ctx, p.MemberDID, now); err != nil {
+			if n, err := e.store.ResolveActiveSentinelTierAlerts(ctx, p.MemberDID, now); err != nil {
 				log.Printf("sentinel.rotate.resolve_alerts_error: did=%s error=%v", p.MemberDID, err)
 			} else if n > 0 && e.metrics != nil {
 				e.metrics.AlertsResolved.WithLabelValues("auto_green").Add(float64(n))
@@ -774,19 +775,20 @@ func (e *Engine) rotate(ctx context.Context, p relaystore.SentinelProfile, now t
 	//    since the snapshot carry into the new window, fingerprints +
 	//    recipient-domain rows pruned).
 	if err := e.store.RotateSentinelWindow(ctx, relaystore.RotatedSentinelWindow{
-		MemberDID:           p.MemberDID,
-		EMAHourlyVolume:     newEMAs.HourlyVolume,
-		EMABounceRate:       newEMAs.BounceRate,
-		EMAComplaintRate:    newEMAs.ComplaintRate,
-		EMARecipientEntropy: newEMAs.RecipientEntropy,
-		EMASendHourEntropy:  newEMAs.SendHourEntropy,
-		NewWindowStart:      now,
-		CompletedWindows:    completedWindows,
-		CleanWindows:        newClean,
-		UpdatedAt:           now,
-		ObservedSends:       p.WindowSends,
-		ObservedBounces:     p.WindowBounces,
-		ObservedComplaints:  p.WindowComplaints,
+		MemberDID:                   p.MemberDID,
+		EMAHourlyVolume:             newEMAs.HourlyVolume,
+		EMABounceRate:               newEMAs.BounceRate,
+		EMAComplaintRate:            newEMAs.ComplaintRate,
+		EMARecipientEntropy:         newEMAs.RecipientEntropy,
+		EMASendHourEntropy:          newEMAs.SendHourEntropy,
+		NewWindowStart:              now,
+		CompletedWindows:            completedWindows,
+		CleanWindows:                newClean,
+		UpdatedAt:                   now,
+		ObservedSends:               p.WindowSends,
+		ObservedBounces:             p.WindowBounces,
+		ObservedComplaints:          p.WindowComplaints,
+		ObservedSuppressionBypasses: p.WindowSuppressionBypasses,
 	}); err != nil {
 		return err
 	}

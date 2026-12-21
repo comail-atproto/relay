@@ -204,7 +204,12 @@ func CurrentOverrides() *Overrides {
 // while later parse or stat errors retain the last successful snapshot.
 // Web obtains overrides through the private API rather than reading this file.
 func StartOverridesWatcher(ctx context.Context, path string, interval time.Duration) {
-	if pkgProvider == nil {
+	startOverridesWatcher(ctx, path, interval, LoadOverridesFile)
+}
+
+func startOverridesWatcher(ctx context.Context, path string, interval time.Duration, load func(string) (*Overrides, error)) {
+	provider := pkgProvider
+	if provider == nil {
 		log.Printf("featureflags.overrides: Init not called; watcher not started")
 		return
 	}
@@ -215,9 +220,9 @@ func StartOverridesWatcher(ctx context.Context, path string, interval time.Durat
 	// Initial load. A malformed file on first boot falls back to empty.
 	if ov, err := LoadOverridesFile(path); err != nil {
 		log.Printf("featureflags.overrides: initial load failed, using env base: %v", err)
-		pkgProvider.SetOverrides(emptyOverrides())
+		provider.SetOverrides(emptyOverrides())
 	} else {
-		pkgProvider.SetOverrides(ov)
+		provider.SetOverrides(ov)
 		if n := ov.Len(); n > 0 {
 			log.Printf("featureflags.overrides: loaded %d override(s) from %s", n, path)
 		}
@@ -238,10 +243,13 @@ func StartOverridesWatcher(ctx context.Context, path string, interval time.Durat
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				// An API write can publish a newer snapshot while the
+				// watcher reads the file. Leave that snapshot in place
+				// and recheck the file on the next tick.
+				previous := provider.overrides.Load()
 				fi, err := os.Stat(path)
 				if errors.Is(err, fs.ErrNotExist) {
-					if !missing {
-						pkgProvider.SetOverrides(emptyOverrides())
+					if !missing && provider.overrides.CompareAndSwap(previous, emptyOverrides()) {
 						lastMod, lastSize = time.Time{}, 0
 						missing = true
 						log.Printf("featureflags.overrides: file gone, reverted to env base")
@@ -256,13 +264,15 @@ func StartOverridesWatcher(ctx context.Context, path string, interval time.Durat
 				if fi.ModTime().Equal(lastMod) && fi.Size() == lastSize {
 					continue
 				}
-				ov, err := LoadOverridesFile(path)
+				ov, err := load(path)
 				if err != nil {
 					log.Printf("featureflags.overrides: malformed file, keeping current snapshot: %v", err)
 					continue
 				}
+				if !provider.overrides.CompareAndSwap(previous, ov) {
+					continue
+				}
 				lastMod, lastSize = fi.ModTime(), fi.Size()
-				pkgProvider.SetOverrides(ov)
 				log.Printf("featureflags.overrides: reloaded %d override(s)", ov.Len())
 			}
 		}
@@ -298,6 +308,20 @@ func Enabled(ctx context.Context, key string, ec openfeature.EvaluationContext) 
 		log.Printf("featureflags.enabled: eval issue key=%s reason=%s err=%v", key, det.Reason, err)
 	}
 	return v
+}
+
+// ApplicationBounceOwnersManage reports whether the operator's current
+// control leaves reporting choices to account owners.
+func ApplicationBounceOwnersManage() bool {
+	p := pkgProvider
+	if p == nil {
+		return false
+	}
+	if _, forced := p.features.Lookup(ApplicationBounces); forced {
+		return false
+	}
+	control, ok := p.overrides.Load().get(ApplicationBounces, time.Now())
+	return ok && control.Value == nil && control.Rollout != nil && *control.Rollout == 0
 }
 
 // On evaluates without a subject DID, including live override precedence.

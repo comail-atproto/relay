@@ -85,7 +85,7 @@ type ComplaintHandler func(ctx context.Context, memberDID, senderDomain, recipie
 // FBLReportProcessor atomically deduplicates an authenticated report and
 // persists its feedback evidence before reputation callbacks run.
 type FBLReportProcessor interface {
-	ProcessFBLReport(ctx context.Context, memberDID, messageID, originalRecipient, recipientHash, feedbackType string) (claimed, recipientMatched, suppressionChanged bool, err error)
+	ProcessFBLReport(ctx context.Context, memberDID, senderDomain, messageID, originalRecipient, recipientHash, feedbackType, providerUA string) (claimed, recipientMatched, suppressionChanged bool, err error)
 }
 
 // DMARCReportHandler is invoked once per successfully-parsed DMARC aggregate
@@ -1675,9 +1675,17 @@ func (s *inboundSession) forwardReply(rcpt, forwardTo string, data []byte) error
 // forwardAliasMessage delivers one independent copy to every alias target.
 // With a VERPSigner configured AND a forwarder that supports verbatim
 // envelope senders, each outbound envelope is a signed alias VERP token bound
-// to the alias id, so any target's bounce attributes back to the alias. A
-// partial failure is returned only after every target has been attempted.
+// to the alias id, so any target's bounce attributes back to the alias.
+// Check provider holds before fan-out so a known hold does not cause partial
+// delivery. Other delivery failures are returned after all targets are tried.
 func (s *inboundSession) forwardAliasMessage(rcpt inboundRcpt, data []byte) error {
+	if f, ok := s.server.forwarder.(interface {
+		checkAliasHolds(context.Context, []string) (string, error)
+	}); ok && len(rcpt.aliasTargets) > 1 && validateNoSmuggling(data) == nil {
+		if target, err := f.checkAliasHolds(context.Background(), rcpt.aliasTargets); err != nil {
+			return s.forwardFailure(rcpt.addr, target, err)
+		}
+	}
 	var firstErr error
 	for _, target := range rcpt.aliasTargets {
 		if err := s.forwardAliasTarget(rcpt, target, data); err != nil && firstErr == nil {
@@ -1721,20 +1729,21 @@ func (s *inboundSession) forwardVia(rcpt, forwardTo string, data []byte, do func
 		}
 	}
 	if err := do(context.Background()); err != nil {
-		s.recordForward("failed")
-		log.Printf("inbound.forward_error: to=%s forward_to=%s error=%v", rcptRedacted, forwardRedacted, err)
-		// Any forwarding failure → 4xx so the sending MTA retries. Even
-		// permanent-upstream 5xx is translated to 4xx here because the
-		// message hasn't been durably accepted yet and a client-side retry
-		// is preferable to a silent drop.
-		return &smtp.SMTPError{
-			Code:         451,
-			EnhancedCode: smtp.EnhancedCode{4, 4, 1},
-			Message:      fmt.Sprintf("temporary forwarding failure: %v", err),
-		}
+		return s.forwardFailure(rcpt, forwardTo, err)
 	}
 	s.recordForward("sent")
 	return nil
+}
+
+func (s *inboundSession) forwardFailure(rcpt, target string, err error) error {
+	s.recordForward("failed")
+	log.Printf("inbound.forward_error: to=%s forward_to=%s error=%v", loghash.Member(rcpt), loghash.Member(target), err)
+	// Ask the sending MTA to retry because we have not durably accepted the message.
+	return &smtp.SMTPError{
+		Code:         451,
+		EnhancedCode: smtp.EnhancedCode{4, 4, 1},
+		Message:      fmt.Sprintf("temporary forwarding failure: %v", err),
+	}
 }
 
 // enqueueWebhookDelivery accepts-then-queues an inbound message for
@@ -1888,7 +1897,8 @@ func (s *inboundSession) processFBL(rcpt string, data []byte) inboundLogDraft {
 	// Both the reviewed source policy and operator DKIM must pass before
 	// attribution. Failed checks still accept and summarize the report, and
 	// operator forwarding retains the original when configured.
-	if !s.fblPassesAuth(memberDID, report) {
+	complaintDomain, authenticated := s.authenticateFBL(memberDID, report)
+	if !authenticated {
 		log.Printf("inbound.fbl.auth_failed: did=%s from=%s remote_ip=%s reason=authenticity_gate",
 			loghash.ForLog(memberDID), loghash.Recipient(s.from), loghash.Member(s.remoteIP))
 		return inboundLogDraft{
@@ -1919,8 +1929,8 @@ func (s *inboundSession) processFBL(rcpt string, data []byte) inboundLogDraft {
 		recipientHash = hash
 	}
 	claimed, recipientMatched, suppressionChanged, claimErr := s.server.fblReportProcessor.ProcessFBLReport(
-		context.Background(), memberDID, report.OriginalMessageID,
-		report.OriginalRcptTo, recipientHash, report.FeedbackType)
+		context.Background(), memberDID, complaintDomain, report.OriginalMessageID,
+		report.OriginalRcptTo, recipientHash, report.FeedbackType, report.UserAgent)
 	if claimErr != nil {
 		log.Printf("inbound.fbl.replay_claim_error: did=%s error=%v", loghash.ForLog(memberDID), claimErr)
 		return inboundLogDraft{classification: "fbl-arf", memberDID: memberDID, disposition: "unattributed", payloadSummary: "authenticated feedback; replay claim failed"}
@@ -1985,22 +1995,22 @@ func isReputationFBLType(feedbackType string) bool {
 	}
 }
 
-// fblPassesAuth requires a uniquely parseable identity covered by operator DKIM.
+// authenticateFBL requires a uniquely parseable identity covered by operator DKIM.
 // A configured source-IP policy further restricts authenticated complaints.
-func (s *inboundSession) fblPassesAuth(memberDID string, report *arf.Report) bool {
+func (s *inboundSession) authenticateFBL(memberDID string, report *arf.Report) (string, bool) {
 	if s.server.fblSourcePolicyInvalid {
 		log.Printf("inbound.fbl.auth.source_policy_invalid: did=%s reputation_attribution=disabled", loghash.ForLog(memberDID))
-		return false
+		return "", false
 	}
 	if s.server.fblVerifier == nil {
 		log.Printf("inbound.fbl.auth.dkim_verifier_missing: did=%s reputation_attribution=disabled", loghash.ForLog(memberDID))
-		return false
+		return "", false
 	}
 	if len(s.server.fblAllowedCIDRs) > 0 {
 		ip := net.ParseIP(s.remoteIP)
 		if ip == nil {
 			log.Printf("inbound.fbl.auth.ip_parse_failed: did=%s remote_ip=%q", loghash.ForLog(memberDID), loghash.Member(s.remoteIP))
-			return false
+			return "", false
 		}
 		inList := false
 		for _, cidr := range s.server.fblAllowedCIDRs {
@@ -2011,38 +2021,52 @@ func (s *inboundSession) fblPassesAuth(memberDID string, report *arf.Report) boo
 		}
 		if !inList {
 			log.Printf("inbound.fbl.auth.ip_not_allowed: did=%s remote_ip=%s", loghash.ForLog(memberDID), loghash.Member(s.remoteIP))
-			return false
+			return "", false
 		}
 	}
 	if len(report.OriginalRaw) == 0 {
 		log.Printf("inbound.fbl.auth.no_original_raw: did=%s (provider redacted Part 3; cannot verify DKIM)", loghash.ForLog(memberDID))
-		return false
+		return "", false
 	}
-	if !fblOriginalAttributionSafe(report.OriginalRaw, report.OriginalMessageID, memberDID) {
+	domain, safe := fblOriginalAttribution(report.OriginalRaw, report.OriginalMessageID, memberDID)
+	if !safe {
 		log.Printf("inbound.fbl.auth.ambiguous_original_headers: did=%s", loghash.ForLog(memberDID))
-		return false
+		return "", false
 	}
 	if !s.server.fblVerifier(report.OriginalRaw) {
 		log.Printf("inbound.fbl.auth.dkim_fail: did=%s from=%s", loghash.ForLog(memberDID), loghash.Recipient(s.from))
-		return false
+		return "", false
 	}
 
-	return true
+	return domain, true
 }
 
-func fblOriginalAttributionSafe(raw []byte, expectedMessageID, expectedDID string) bool {
+func fblOriginalAttribution(raw []byte, expectedMessageID, expectedDID string) (string, bool) {
 	msg, err := mail.ReadMessage(bytes.NewReader(raw))
 	if err != nil {
-		return false
+		return "", false
 	}
 	ids := msg.Header[textproto.CanonicalMIMEHeaderKey("Message-ID")]
 	dids := msg.Header[textproto.CanonicalMIMEHeaderKey("X-Atmos-Member-Did")]
 	if len(ids) != 1 || len(dids) != 1 ||
 		strings.TrimSpace(ids[0]) != strings.TrimSpace(expectedMessageID) ||
 		strings.TrimSpace(dids[0]) != strings.TrimSpace(expectedDID) {
-		return false
+		return "", false
 	}
-	return true
+	// Domain history requires one signed From. Reports without one still
+	// follow the existing reputation and suppression rules.
+	from := msg.Header["From"]
+	if len(from) != 1 {
+		return "", true
+	}
+	addr, err := mail.ParseAddress(from[0])
+	if err != nil {
+		return "", true
+	}
+	if at := strings.LastIndexByte(addr.Address, '@'); at >= 0 {
+		return strings.ToLower(addr.Address[at+1:]), true
+	}
+	return "", true
 }
 
 func (s *inboundSession) recordInbound(class string) {

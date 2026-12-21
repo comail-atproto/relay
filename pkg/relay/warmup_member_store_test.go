@@ -6,8 +6,10 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"net"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -361,5 +363,115 @@ func TestUnifiedWarmupQuery_ReturnsBothKinds(t *testing.T) {
 	}
 	if !kinds[relaystore.OpWarmupSharedPlatform] || !kinds[relaystore.OpWarmupOurDomain] {
 		t.Errorf("unified query kinds = %v, want both shared_platform and our_domain", kinds)
+	}
+}
+
+func TestMemberWarmupBatchSelectsEligibleOwnedDomain(t *testing.T) {
+	store := newMemberWarmupTestStore(t)
+	const did = "did:plc:multidomain"
+	const primary = "operator.example.com"
+	const secondary = "cooperative.example.com"
+	w := memberWarmupTestSender(t, store, did, primary)
+	w.ownedSenderDomains[secondary] = struct{}{}
+	w.ownedSenderDomains["unowned.example"] = struct{}{}
+	keys := w.operatorKeys
+	records := map[string]string{}
+	for _, domain := range []string{primary, secondary} {
+		records[keys.RSASelectorName()+"._domainkey."+domain+"."] = keys.RSADNSRecord()
+		records[keys.EdSelectorName()+"._domainkey."+domain+"."] = keys.EdDNSRecord()
+	}
+	serveTestDKIMRecords(t, records)
+	w.memberLookup = func(context.Context, string) (*MemberWithDomains, error) {
+		return &MemberWithDomains{DID: did, Status: relaystore.StatusActive, Domains: []DomainInfo{
+			{Domain: primary, DKIMKeys: keys}, {Domain: secondary, DKIMKeys: keys}, {Domain: "outside-allowlist.example"},
+		}}, nil
+	}
+	w.warmupEligibilityCheck = func(_ context.Context, domain string) (bool, error) {
+		return domain == secondary, nil
+	}
+	if domains, err := w.ListMemberWarmupDomains(t.Context(), did); err != nil || len(domains) != 1 || domains[0] != secondary {
+		t.Fatalf("warmup domains = %v, %v, want only %s", domains, err, secondary)
+	}
+	for _, domain := range []string{primary, "unowned.example", "outside-allowlist.example"} {
+		if _, err := w.SendBatchForDomain(t.Context(), did, domain); err == nil {
+			t.Fatalf("ineligible domain %s was accepted", domain)
+		}
+	}
+	w.warmupEligibilityCheck = func(context.Context, string) (bool, error) {
+		return false, errors.New("eligibility lookup unavailable")
+	}
+	if _, err := w.SendBatchForDomain(t.Context(), did, secondary); err == nil {
+		t.Fatal("eligibility lookup failure allowed a send")
+	}
+	w.warmupEligibilityCheck = func(context.Context, string) (bool, error) { return true, nil }
+	for _, domain := range []string{secondary, ""} {
+		res, err := w.SendBatchForDomain(t.Context(), did, domain)
+		if err != nil || res == nil || res.Sent != 1 {
+			t.Fatalf("warmup %q = %+v, %v", domain, res, err)
+		}
+	}
+	sends, err := store.ListOperatorWarmupSends(t.Context(), 10, time.Time{})
+	if err != nil || len(sends) != 2 {
+		t.Fatalf("warmup ledger = %+v, %v", sends, err)
+	}
+	want := map[string]bool{primary: true, secondary: true}
+	for _, send := range sends {
+		domain := send.SenderDomain
+		if !want[domain] || send.SenderDID != did || !strings.HasSuffix(send.FromAddr, "@"+domain) {
+			t.Fatalf("unexpected audit row: %+v", send)
+		}
+		delete(want, domain)
+	}
+}
+
+func TestMemberWarmupBatchStopsWhenEligibilityIsRevoked(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		wantSent int
+	}{
+		{name: "during DKIM lookup", wantSent: 0},
+		{name: "after first seed", wantSent: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newMemberWarmupTestStore(t)
+			const did = "did:plc:member"
+			const domain = "cooperative.example.com"
+			w := memberWarmupTestSender(t, store, did, domain)
+			if err := store.InsertWarmupSeed(t.Context(), "second@example.com"); err != nil {
+				t.Fatal(err)
+			}
+			keys := w.operatorKeys
+			w.memberLookup = func(context.Context, string) (*MemberWithDomains, error) {
+				return &MemberWithDomains{DID: did, Status: relaystore.StatusActive, Domains: []DomainInfo{
+					{Domain: "operator.example.com"}, {Domain: domain, DKIMKeys: keys},
+				}}, nil
+			}
+			serveTestDKIMRecords(t, map[string]string{
+				keys.RSASelectorName() + "._domainkey." + domain + ".": keys.RSADNSRecord(),
+				keys.EdSelectorName() + "._domainkey." + domain + ".":  keys.EdDNSRecord(),
+			})
+			if tc.wantSent == 0 {
+				var dnsStarted atomic.Bool
+				dial := net.DefaultResolver.Dial
+				net.DefaultResolver.Dial = func(ctx context.Context, network, address string) (net.Conn, error) {
+					dnsStarted.Store(true)
+					return dial(ctx, network, address)
+				}
+				w.warmupEligibilityCheck = func(context.Context, string) (bool, error) {
+					return !dnsStarted.Load(), nil
+				}
+			} else {
+				w.warmupEligibilityCheck = func(context.Context, string) (bool, error) {
+					return w.queue.Depth() == 0, nil
+				}
+			}
+			res, err := w.SendBatchForDomain(t.Context(), did, domain)
+			if !errors.Is(err, ErrWarmupDomainIneligible) || res == nil || res.Sent != tc.wantSent {
+				t.Errorf("warmup = %+v, %v, want %d sent and ErrWarmupDomainIneligible", res, err, tc.wantSent)
+			}
+			if got := w.queue.Depth(); got != tc.wantSent {
+				t.Errorf("queue depth = %d, want %d", got, tc.wantSent)
+			}
+		})
 	}
 }

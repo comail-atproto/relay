@@ -186,6 +186,7 @@ func main() {
 	metricsRegistry.MustRegister(collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	metricsRegistry.MustRegister(collectors.NewGoCollector())
 	metrics := relay.NewMetrics(metricsRegistry)
+	safetyMetrics := relay.NewSendingSafetyMetrics(metricsRegistry, store)
 	if err := initializeProviderDeliveryHolds(context.Background(), store, metrics, os.Getenv("COMAIL_INITIAL_PROVIDER_DELIVERY_HOLDS")); err != nil {
 		slog.Error("initialize provider delivery holds", "err", err)
 		os.Exit(1)
@@ -381,13 +382,32 @@ func main() {
 		qc.ProviderHoldGate = store
 		return qc
 	}())
+	billingWorker, creditPolicy, err := cfg.CreditBilling.configure(store)
+	if err != nil {
+		log.Fatalf("configure credit billing: %v", err)
+	}
 	spool := relay.NewSpool(spoolDir)
+	spool.SetCreditAcceptanceChecker(func(id string) (bool, error) {
+		return store.HasAcceptedCreditUsage(context.Background(), id)
+	})
+	spool.SetRejectedMessageDeleter(func(id int64) error {
+		return store.DeleteRejectedMessage(context.Background(), id)
+	})
 	queue.SetSpool(spool)
 	queue.SetMetrics(metrics)
 
-	// Recover pending deliveries from the durable spool.
+	// Remove queued rows whose credit batch never committed before loading
+	// the spool. Their .credit files are discarded below; deleting the rows
+	// first keeps the orphan worker from marking them failed forever.
+	if err := store.CleanupUnacceptedCreditBatchMessages(context.Background()); err != nil {
+		log.Fatalf("spool.credit_batch_cleanup: %v", err)
+	}
+	// Recover pending deliveries from the durable spool. Fail startup
+	// rather than serve with a partially recovered spool: a transient
+	// credit-acceptance read error must retry recovery on restart instead
+	// of stranding accepted .credit mail in a running process.
 	if reloaded, err := queue.LoadSpool(); err != nil {
-		log.Printf("spool.reload: error=%v", err)
+		log.Fatalf("spool.reload: %v", err)
 	} else if reloaded > 0 {
 		log.Printf("spool.reload: recovered %d queued messages", reloaded)
 	}
@@ -398,6 +418,7 @@ func main() {
 		queue:          queue,
 		metrics:        metrics,
 		rateLimiter:    rateLimiter,
+		creditPolicy:   creditPolicy,
 		labelChecker:   labelChecker,
 		ospreyEnforcer: ospreyEnforcer,
 		ospreyEmitter:  ospreyEmitter,
@@ -406,6 +427,7 @@ func main() {
 		operatorKeys:   operatorKeys,
 		verpSigner:     verpSigner,
 		dkimDNSCache:   relay.NewDKIMDNSCache(5 * time.Minute),
+		smtpDNSGate:    relay.NewDNSGate(relay.DNSGateConfig{Verifier: dns.NewVerifier(net.DefaultResolver)}),
 		cfg:            cfg,
 		warmingCfg:     warmingCfg,
 		sentinel:       sentinelEngine,
@@ -434,6 +456,10 @@ func main() {
 		slog.Error("configure Inbox alias senders", "err", err)
 		os.Exit(1)
 	}
+	if err := submissions.configureInboxLocalDelivery(cfg); err != nil {
+		slog.Error("configure Inbox local delivery", "err", err)
+		os.Exit(1)
+	}
 	if err := submissions.configureInboxDomainSigning(cfg); err != nil {
 		slog.Error("configure Inbox domain signing", "err", err)
 		os.Exit(1)
@@ -450,6 +476,11 @@ func main() {
 	// has been constructed.
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	if ospreyEnforcer != nil {
+		relay.GoSafe("metrics.osprey_safety", func() {
+			safetyMetrics.RunOsprey(ctx, ospreyEnforcer)
+		})
+	}
 	apps, err := newApplicationServices(cfg)
 	if err != nil {
 		log.Fatalf("application routing configuration rejected: %v", err)
@@ -531,6 +562,7 @@ func main() {
 		Domain:              cfg.Domain,
 		MemberStatusBaseURL: cfg.PublicBaseURL,
 		TLSConfig:           tlsConfig,
+		LookupSigningKeys:   store.GetOwnedMemberDomainSigningKeys,
 	}, memberLookup, sendCheck, onAccept)
 	// Refresh account safety state on MAIL FROM without reparsing DKIM
 	// or reloading API keys. Repeated MAIL/RSET cycles must not amplify
@@ -538,9 +570,7 @@ func main() {
 	smtpServer.SetAccountClassLookup(submissions.LookupAccountClass)
 	smtpServer.SetRecipientCheck(submissions.CheckRecipient)
 	smtpServer.SetMetrics(metrics)
-	smtpServer.SetDNSGate(relay.NewDNSGate(relay.DNSGateConfig{
-		Verifier: dns.NewVerifier(net.DefaultResolver),
-	}))
+	smtpServer.SetDNSGate(submissions.smtpDNSGate)
 	// Update last-used timestamps synchronously with a two-second deadline.
 	// Timestamp failures are logged but must not reject the SMTP session.
 	smtpServer.SetOnAuthSuccess(func(did, domain, keyID string) {
@@ -589,7 +619,7 @@ func main() {
 	// Share live domain authorization across submission, test and warmup
 	// sends, queue release, and the UI. Do not cache positive control
 	// checks: the next submission or release must observe control loss.
-	senderDomainControlVerifier := domain.NewVerifier(
+	senderDomainControlVerifier := domain.NewSenderVerifier(
 		relay.HandleResolverAdapter{R: didResolver},
 		net.DefaultResolver,
 	)
@@ -616,6 +646,7 @@ func main() {
 		queue:                    queue,
 		labelChecker:             labelChecker,
 		spfChecker:               spfChecker,
+		invalidateDKIMDNS:        submissions.dkimDNSCache.Invalidate,
 		operatorKeys:             operatorKeys,
 		mailTemplates:            mailTemplates,
 		verpSigner:               verpSigner,
@@ -629,6 +660,7 @@ func main() {
 		sessionVerifier:          dashSessionVerifier,
 		sessionIssuer:            dashSessionIssuer,
 		ospreyEnforcer:           ospreyEnforcer,
+		operatorSendingGates:     submissions.operatorSendingGates,
 		memberSafetyPolicyCheck:  memberSafetyPolicyCheck,
 	}
 	adminDependencies.inboxDomainProvisionToken = submissions.inboxDomainProvisionToken
@@ -768,6 +800,9 @@ func main() {
 	})
 	log.Printf("inbound_webhook.worker.enabled")
 
+	if billingWorker != nil {
+		relay.GoSafe("credit_billing.worker", func() { billingWorker.Run(ctx) })
+	}
 	startBackgroundWorkers(workerDeps{
 		ctx:             ctx,
 		cfg:             cfg,

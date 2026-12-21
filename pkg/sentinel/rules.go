@@ -103,6 +103,14 @@ type Thresholds struct {
 	ListWashingYellow float64
 	ListWashingOrange float64
 	ListWashingRed    float64
+
+	// TransactionalBypassYellow/Orange/Red are the share of a window's
+	// sends that overrode an unsubscribe suppression before the
+	// transactional_bypass rule fires. The rule's absolute floors keep
+	// a few legitimate login links from alarming.
+	TransactionalBypassYellow float64
+	TransactionalBypassOrange float64
+	TransactionalBypassRed    float64
 }
 
 // mergeThresholds returns a new Thresholds with each field taken from
@@ -133,6 +141,9 @@ func mergeThresholds(partial, defaults Thresholds) Thresholds {
 		ListWashingYellow:          pick(partial.ListWashingYellow, defaults.ListWashingYellow),
 		ListWashingOrange:          pick(partial.ListWashingOrange, defaults.ListWashingOrange),
 		ListWashingRed:             pick(partial.ListWashingRed, defaults.ListWashingRed),
+		TransactionalBypassYellow:  pick(partial.TransactionalBypassYellow, defaults.TransactionalBypassYellow),
+		TransactionalBypassOrange:  pick(partial.TransactionalBypassOrange, defaults.TransactionalBypassOrange),
+		TransactionalBypassRed:     pick(partial.TransactionalBypassRed, defaults.TransactionalBypassRed),
 	}
 }
 
@@ -156,6 +167,9 @@ func DefaultThresholds() Thresholds {
 		ListWashingYellow:          0.30,
 		ListWashingOrange:          0.50,
 		ListWashingRed:             0.70,
+		TransactionalBypassYellow:  0.25,
+		TransactionalBypassOrange:  0.50,
+		TransactionalBypassRed:     0.75,
 	}
 }
 
@@ -238,9 +252,7 @@ func (rc RuleContext) effectiveComplaintRate() float64 {
 	return float64(rc.Profile.WindowComplaints) / float64(rc.Profile.WindowSends)
 }
 
-// EvaluateAll runs every rule and returns the union of fires. The tick
-// loop then dedupes and persists, and tier computation picks the
-// highest-severity rule for the profile's overall tier.
+// EvaluateAll runs every rule and returns the fires for alert persistence.
 func EvaluateAll(rc RuleContext) []RuleResult {
 	if rc.Allowlisted {
 		return nil
@@ -254,6 +266,7 @@ func EvaluateAll(rc RuleContext) []RuleResult {
 		ruleOffHoursBurst,
 		ruleNewSenderVelocity,
 		ruleListWashing,
+		ruleTransactionalBypass,
 	}
 	var out []RuleResult
 	for _, r := range rules {
@@ -716,6 +729,53 @@ func ruleListWashing(rc RuleContext) *RuleResult {
 			"unique_attempts": rc.ListWashingUniqueAttempts,
 			"unique_bounces":  rc.ListWashingUniqueBounces,
 			"bounce_fraction": frac,
+		},
+	}
+}
+
+// Transactional bypass floors: the minimum bypassed recipients in a window
+// before each tier can fire. A few login links to unsubscribed users are
+// legitimate; bulk mail wearing a transactional tag is the abuse shape.
+const (
+	transactionalBypassFloorYellow = 10
+	transactionalBypassFloorOrange = 25
+	transactionalBypassFloorRed    = 50
+)
+
+// ruleTransactionalBypass fires when a large share of a window's sends
+// overrode an unsubscribe suppression because they claimed a user-initiated
+// transactional category. Each tier needs both its share and its absolute
+// floor. It only alerts: a hard cap would drop legitimate login links.
+// Always active, so a new sender cannot hide behind maturity.
+func ruleTransactionalBypass(rc RuleContext) *RuleResult {
+	bypasses := rc.Profile.WindowSuppressionBypasses
+	if bypasses < transactionalBypassFloorYellow || rc.Profile.WindowSends <= 0 {
+		return nil
+	}
+	ratio := float64(bypasses) / float64(rc.Profile.WindowSends)
+	red := applyMult(rc.Thresholds.TransactionalBypassRed, rc.ThresholdMult)
+	orange := applyMult(rc.Thresholds.TransactionalBypassOrange, rc.ThresholdMult)
+	yellow := applyMult(rc.Thresholds.TransactionalBypassYellow, rc.ThresholdMult)
+	tier := ""
+	switch {
+	case bypasses >= transactionalBypassFloorRed && ratio >= red:
+		tier = TierRed
+	case bypasses >= transactionalBypassFloorOrange && ratio >= orange:
+		tier = TierOrange
+	case bypasses >= transactionalBypassFloorYellow && ratio >= yellow:
+		tier = TierYellow
+	}
+	if tier == "" {
+		return nil
+	}
+	return &RuleResult{
+		RuleName: relaystore.SentinelRuleTransactionalBypass,
+		Tier:     tier,
+		Summary:  fmt.Sprintf("%d of %d sends bypassed an unsubscribe suppression (%.0f%%)", bypasses, rc.Profile.WindowSends, ratio*100),
+		Metrics: map[string]any{
+			"window_suppression_bypasses": bypasses,
+			"window_sends":                rc.Profile.WindowSends,
+			"bypass_ratio":                ratio,
 		},
 	}
 }

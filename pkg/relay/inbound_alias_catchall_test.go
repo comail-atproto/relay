@@ -11,6 +11,7 @@ package relay
 import (
 	"context"
 	gosmtp "net/smtp"
+	"slices"
 	"testing"
 )
 
@@ -139,24 +140,26 @@ func TestInboundCatchAll_ForwardsArbitraryLocalpart(t *testing.T) {
 // catch-all is never consulted for that address.
 func TestInboundCatchAll_ExactBeatsCatchAll(t *testing.T) {
 	aliases := map[string]aliasFixture{
-		"shop@vanity.example": {target: "exact-target@inbox.example", id: 200, did: "did:plc:exact"},
-		"*@vanity.example":    {target: "catch-target@inbox.example", id: 201, did: "did:plc:catch"},
+		"shop@vanity.example": {target: "sales@inbox.example,orders@inbox.example", id: 200, did: "did:plc:owner"},
+		"*@vanity.example":    {target: "owner@inbox.example,office@inbox.example", id: 201, did: "did:plc:owner"},
 	}
-	env, closer := newCatchAllTestServer(t, true, nil, aliases)
+	env, closer := newCatchAllTestServer(t, true, map[string]string{"vanity.example": ""}, aliases)
 	defer closer()
 
-	if err := sendAliasTestMail(env.addr, "shop@vanity.example"); err != nil {
-		t.Fatalf("SendMail: %v", err)
+	for _, address := range []string{"shop@vanity.example", "other@vanity.example"} {
+		if err := sendAliasTestMail(env.addr, address); err != nil {
+			t.Fatal(err)
+		}
 	}
-	call := env.fwd.lastCall()
-	if call == nil {
-		t.Fatal("expected a forward call")
+	var recipients []string
+	for _, call := range env.fwd.callsSnapshot() {
+		recipients = append(recipients, call.to)
 	}
-	if call.to != "exact-target@inbox.example" {
-		t.Errorf("exact must win: forwarded to %q want exact-target@inbox.example", call.to)
+	if want := []string{"sales@inbox.example", "orders@inbox.example", "owner@inbox.example", "office@inbox.example"}; !slices.Equal(recipients, want) {
+		t.Errorf("forwarded to %v, want %v", recipients, want)
 	}
-	if got := env.touchedIDs(); len(got) != 1 || got[0] != 200 {
-		t.Errorf("touch ids: got %v want [200]", got)
+	if got := env.touchedIDs(); !slices.Equal(got, []int64{200, 201}) {
+		t.Errorf("touch ids: got %v want [200 201]", got)
 	}
 }
 

@@ -52,6 +52,8 @@ type SMTPConfig struct {
 	TLSConfig           *tls.Config
 	MaxMsgSize          int64         // max message size in bytes (default 10MB)
 	ReadTimeout         time.Duration // default 60s
+	// LookupSigningKeys returns the active keys for the authenticated enrollment.
+	LookupSigningKeys func(ctx context.Context, did, domain, ownershipID string) (relaystore.DomainSigningKeys, error)
 }
 
 // MemberLookupFunc returns a member and all their domains for SMTP AUTH.
@@ -101,6 +103,7 @@ type MemberWithDomains struct {
 // DomainInfo holds domain-level credentials for SMTP AUTH matching.
 type DomainInfo struct {
 	Domain       string
+	OwnershipID  string
 	APIKeyHash   []byte
 	DKIMKeys     *DKIMKeys
 	DKIMSelector string
@@ -163,6 +166,7 @@ func (m APIKeyMatch) PermitsDomain(domain string) bool {
 type AuthMember struct {
 	DID          string
 	Domain       string
+	ownershipID  string
 	Status       string
 	SendCount    int64
 	DKIMKeys     *DKIMKeys
@@ -232,6 +236,7 @@ type SMTPServer struct {
 	memberLookup         MemberLookupFunc
 	accountLookupMu      sync.RWMutex
 	accountClassLookup   AccountClassLookupFunc
+	lookupSigningKeys    func(context.Context, string, string, string) (relaystore.DomainSigningKeys, error)
 	sendCheck            SendCheckFunc
 	recipientCheck       func(context.Context, *AuthMember, string) error
 	onAccept             OnAcceptFunc
@@ -306,6 +311,7 @@ func (s *SMTPServer) SetAccountClassLookup(fn AccountClassLookupFunc) {
 func NewSMTPServer(cfg SMTPConfig, lookup MemberLookupFunc, check SendCheckFunc, accept OnAcceptFunc) *SMTPServer {
 	s := &SMTPServer{
 		memberLookup:         lookup,
+		lookupSigningKeys:    cfg.LookupSigningKeys,
 		sendCheck:            check,
 		onAccept:             accept,
 		domain:               cfg.Domain,
@@ -583,7 +589,7 @@ func (s *smtpSession) Auth(mech string) (sasl.Server, error) {
 			s.mu.Lock()
 			s.allDomainsKey = true
 			s.authMember = mwd
-			s.authDomains = mwd.Domains
+			s.authDomains = append([]DomainInfo(nil), mwd.Domains...)
 			s.authKeyID = match.KeyID
 			s.member = nil
 			s.mu.Unlock()
@@ -625,11 +631,7 @@ func (s *smtpSession) Auth(mech string) (sasl.Server, error) {
 		}
 
 		if s.server.dnsGate != nil {
-			var selectors []string
-			if matched.DKIMSelector != "" {
-				selectors = append(selectors, matched.DKIMSelector+"r", matched.DKIMSelector+"e")
-			}
-			if err := s.server.dnsGate.Check(s.sessionCtx, matched.Domain, selectors); err != nil {
+			if err := s.server.dnsGate.CheckDomain(s.sessionCtx, matched); err != nil {
 				log.Printf("smtp.auth: did=%q domain=%s ip=%q success=false failure_reason=dns_verification error=%v", loghash.ForLog(username), matched.Domain, loghash.Member(s.conn.Hostname()), err)
 				authFail()
 				return &smtp.SMTPError{
@@ -658,6 +660,7 @@ func (s *smtpSession) Auth(mech string) (sasl.Server, error) {
 		s.member = &AuthMember{
 			DID:            mwd.DID,
 			Domain:         matched.Domain,
+			ownershipID:    matched.OwnershipID,
 			Status:         mwd.Status,
 			SendCount:      mwd.SendCount,
 			DKIMKeys:       matched.DKIMKeys,
@@ -812,12 +815,17 @@ func (s *smtpSession) Mail(from string, opts *smtp.MailOptions) error {
 				Message:      fmt.Sprintf("Sender domain %s is not registered to this account", senderDomain),
 			}
 		}
+		keys, err := s.refreshSigningKeys(authMember.DID, matched.Domain, matched.OwnershipID, matched.DKIMKeys)
+		if err != nil {
+			return err
+		}
+		updated := *matched
+		if keys != matched.DKIMKeys {
+			updated.DKIMKeys = keys
+			updated.DKIMSelector = keys.Selector
+		}
 		if s.server.dnsGate != nil {
-			var selectors []string
-			if matched.DKIMSelector != "" {
-				selectors = append(selectors, matched.DKIMSelector+"r", matched.DKIMSelector+"e")
-			}
-			if err := s.server.dnsGate.Check(s.sessionCtx, matched.Domain, selectors); err != nil {
+			if err := s.server.dnsGate.CheckDomain(s.sessionCtx, &updated); err != nil {
 				log.Printf("smtp.reject: did=%s domain=%s from=%s reason=dns_verification error=%v", loghash.ForLog(authMember.DID), matched.Domain, loghash.Recipient(from), err)
 				return &smtp.SMTPError{
 					Code:         451,
@@ -828,9 +836,11 @@ func (s *smtpSession) Mail(from string, opts *smtp.MailOptions) error {
 		}
 		// Materialize the per-domain AuthMember for this send.
 		s.mu.Lock()
+		*matched = updated
 		s.member = &AuthMember{
 			DID:                       authMember.DID,
 			Domain:                    matched.Domain,
+			ownershipID:               matched.OwnershipID,
 			Status:                    authMember.Status,
 			SendCount:                 authMember.SendCount,
 			DKIMKeys:                  matched.DKIMKeys,
@@ -869,11 +879,61 @@ func (s *smtpSession) Mail(from string, opts *smtp.MailOptions) error {
 		}
 	}
 
+	keys, err := s.refreshSigningKeys(member.DID, member.Domain, member.ownershipID, member.DKIMKeys)
+	if err != nil {
+		return err
+	}
 	s.mu.Lock()
+	if keys != member.DKIMKeys {
+		s.member.DKIMKeys = keys
+		s.member.DKIMSelector = keys.Selector
+	}
 	s.from = from
 	s.to = nil
 	s.mu.Unlock()
 	return nil
+}
+
+func (s *smtpSession) refreshSigningKeys(did, domain, ownershipID string, current *DKIMKeys) (*DKIMKeys, error) {
+	if s.server.lookupSigningKeys == nil {
+		return current, nil
+	}
+	stored, err := s.server.lookupSigningKeys(s.sessionCtx, did, domain, ownershipID)
+	defer clear(stored.RSA)
+	defer clear(stored.Ed)
+	if errors.Is(err, relaystore.ErrDomainNotFound) {
+		return nil, &smtp.SMTPError{
+			Code: 550, EnhancedCode: smtp.EnhancedCode{5, 7, 1}, Message: "Sending domain is not authorized for this account",
+		}
+	}
+	if err == nil {
+		if current != nil && current.Selector == stored.Selector && current.stored == storedDKIMHashes(stored.RSA, stored.Ed) {
+			return current, nil
+		}
+		var keys *DKIMKeys
+		keys, err = DKIMKeysFromStored(stored.Selector, stored.RSA, stored.Ed)
+		if err == nil {
+			return keys, nil
+		}
+	}
+	log.Printf("smtp.signing_keys_unavailable: did=%s error=%v", loghash.ForLog(did), err)
+	return nil, &smtp.SMTPError{
+		Code: 451, EnhancedCode: smtp.EnhancedCode{4, 3, 0}, Message: "Signing keys temporarily unavailable, please retry",
+	}
+}
+
+func (s *smtpSession) currentSigningMember(member *AuthMember) (*AuthMember, error) {
+	keys, err := s.refreshSigningKeys(member.DID, member.Domain, member.ownershipID, member.DKIMKeys)
+	if err != nil {
+		return nil, err
+	}
+	if keys == member.DKIMKeys {
+		return member, nil
+	}
+	updated := *member
+	updated.DKIMKeys = keys
+	updated.DKIMSelector = keys.Selector
+	return &updated, nil
 }
 
 // Rcpt handles RCPT TO command.
@@ -914,6 +974,11 @@ func (s *smtpSession) Rcpt(to string, opts *smtp.RcptOptions) error {
 	alreadyChecked := len(s.to) > 0
 	s.mu.Unlock()
 	if !alreadyChecked && s.server.sendCheck != nil {
+		var err error
+		member, err = s.currentSigningMember(member)
+		if err != nil {
+			return err
+		}
 		if err := s.server.sendCheck(s.sessionCtx, member, s.from, to); err != nil {
 			log.Printf("smtp.reject: did=%s from=%s to=%s reason=%v", loghash.ForLog(member.DID), loghash.Recipient(s.from), loghash.Recipient(to), err)
 			return err
@@ -921,6 +986,7 @@ func (s *smtpSession) Rcpt(to string, opts *smtp.RcptOptions) error {
 	}
 
 	s.mu.Lock()
+	s.member = member
 	s.to = append(s.to, to)
 	s.mu.Unlock()
 	return nil
@@ -999,7 +1065,18 @@ func (s *smtpSession) Data(r io.Reader) error {
 	}
 
 	if s.server.onAccept != nil {
-		if err := s.server.onAccept(s.sessionCtx, member, from, to, data); err != nil {
+		current, err := s.currentSigningMember(member)
+		if err != nil {
+			return err
+		}
+		// If rotation changed the keys since RCPT TO, check the keys DATA will sign with.
+		if current != member && s.server.sendCheck != nil && len(to) > 0 {
+			err = s.server.sendCheck(s.sessionCtx, current, from, to[0])
+		}
+		if err == nil {
+			err = s.server.onAccept(s.sessionCtx, current, from, to, data)
+		}
+		if err != nil {
 			log.Printf("smtp.reject: did=%s from=%s reason=accept_error error=%v", loghash.ForLog(member.DID), loghash.Recipient(from), err)
 			// Preserve deliberate protocol responses from final acceptance.
 			// Osprey and other safety gates use permanent 5xx errors to tell
@@ -1136,11 +1213,6 @@ func validateSenderHeaders(data []byte, memberDomain, mailbox string) error {
 	}
 
 	return nil
-}
-
-// ValidateMessageSender applies the same sender-header checks as SMTP submission.
-func ValidateMessageSender(data []byte, memberDomain string) error {
-	return validateFromHeader(data, memberDomain)
 }
 
 // requireAlignedSingleAddress parses a single-address header value and

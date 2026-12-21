@@ -115,7 +115,8 @@ func suppressionRank(source string) int {
 // ProcessFBLReport atomically claims an authenticated report and stores its
 // feedback event and any exact-recipient suppression. Deduplication uses the
 // authenticated Message-ID plus a canonical recipient resolved from deliveries.
-func (s *Store) ProcessFBLReport(ctx context.Context, memberDID, messageID, originalRecipient, recipientHash, feedbackType string) (claimed, recipientMatched, suppressionChanged bool, err error) {
+// senderDomain comes from the authenticated original From header.
+func (s *Store) ProcessFBLReport(ctx context.Context, memberDID, senderDomain, messageID, originalRecipient, recipientHash, feedbackType, providerUA string) (claimed, recipientMatched, suppressionChanged bool, err error) {
 	if memberDID == "" || strings.TrimSpace(messageID) == "" {
 		return false, false, false, fmt.Errorf("process FBL report: member and original Message-ID required")
 	}
@@ -123,6 +124,10 @@ func (s *Store) ProcessFBLReport(ctx context.Context, memberDID, messageID, orig
 	negative := feedbackType == "abuse" || feedbackType == "fraud" || feedbackType == "virus"
 	if !negative {
 		return false, false, false, nil
+	}
+	originalRecipient = strings.TrimSpace(originalRecipient)
+	if strings.HasPrefix(strings.ToLower(originalRecipient), "redacted@") {
+		originalRecipient = ""
 	}
 	// Resolve the deduplication recipient before opening the write transaction.
 	// SQLite cannot reliably upgrade a deferred transaction after concurrent
@@ -146,14 +151,6 @@ func (s *Store) ProcessFBLReport(ctx context.Context, memberDID, messageID, orig
 		canonicalRecipientHash = hex.EncodeToString(h[:])
 	}
 	mid := sha256.Sum256([]byte(strings.TrimSpace(messageID)))
-	hosted, err := s.hostedSender(ctx, s.db, memberDID)
-	if err != nil {
-		return false, false, false, err
-	}
-	storedMessageID := strings.TrimSpace(messageID)
-	if hosted {
-		storedMessageID = s.messageKey(storedMessageID)
-	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, false, false, s.recordIfBusy("process_fbl_report", err)
@@ -190,10 +187,33 @@ func (s *Store) ProcessFBLReport(ctx context.Context, memberDID, messageID, orig
 	if err != nil {
 		return false, false, false, err
 	}
-	if _, err := tx.ExecContext(ctx, `
+	hosted, err := s.hostedSender(ctx, tx, memberDID)
+	if err != nil {
+		return false, false, false, err
+	}
+	messageID = strings.TrimSpace(messageID)
+	storedMessageID := messageID
+	if hosted {
+		storedMessageID = s.messageKey(messageID)
+	}
+	event, err := tx.ExecContext(ctx, `
 			INSERT INTO feedback_events (member_did, event_type, message_id, recipient, details, created_at)
-			VALUES (?, 'complaint', ?, '', '', ?)`, memberDID, storedMessageID, formatTime(time.Now().UTC())); err != nil {
+			VALUES (?, 'complaint', ?, '', ?, ?)`,
+		memberDID, storedMessageID, "provider="+NormalizeComplaintProvider(providerUA), formatTime(time.Now().UTC()))
+	if err != nil {
 		return false, false, false, fmt.Errorf("persist FBL feedback event: %w", err)
+	}
+	feedbackID, err := event.LastInsertId()
+	if err != nil {
+		return false, false, false, fmt.Errorf("read FBL feedback ID: %w", err)
+	}
+	// A late report can outlive its delivery, so require any supplied recipient
+	// evidence to match before linking the report to a retained delivery.
+	hasRecipientEvidence := originalRecipient != "" || recipientHash != ""
+	if !hasRecipientEvidence || recipientMatched {
+		if err := s.linkComplaintDeliveries(ctx, tx, feedbackID, memberDID, senderDomain, messageID, recipient); err != nil {
+			return false, false, false, fmt.Errorf("link FBL feedback to deliveries: %w", err)
+		}
 	}
 	if recipientMatched {
 		source := SuppressionSourceFBL
@@ -228,10 +248,6 @@ func (s *Store) resolveFBLRecipient(ctx context.Context, q interface {
 	var match string
 	count := 0
 	seen := map[string]bool{}
-	originalRecipient = strings.TrimSpace(originalRecipient)
-	if strings.HasPrefix(strings.ToLower(originalRecipient), "redacted@") {
-		originalRecipient = ""
-	}
 	for rows.Next() {
 		var recipient, verpKey string
 		if err := rows.Scan(&recipient, &verpKey); err != nil {

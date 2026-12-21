@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -159,6 +160,11 @@ func (s *Store) migrate() error {
 			cursor INTEGER NOT NULL DEFAULT 0
 		);
 		INSERT OR IGNORE INTO cursor (id, cursor) VALUES (1, 0);
+
+		CREATE TABLE IF NOT EXISTS revoked_domain_selectors (
+			did TEXT NOT NULL, domain TEXT NOT NULL COLLATE NOCASE, selector TEXT NOT NULL COLLATE NOCASE,
+			PRIMARY KEY (did, domain, selector)
+		);
 
 		-- Persist revocation before deleting attestations or negating labels.
 		-- The trigger blocks later ingest; UpsertAttestation maps the abort to
@@ -359,16 +365,29 @@ func (s *Store) UpsertAttestation(ctx context.Context, a *Attestation) error {
 	if status == "" {
 		status = "pending"
 	}
-	_, err = s.db.ExecContext(ctx,
+	// Check revocation within the write so a concurrent revoke cannot race it.
+	// Keeping this check in the upsert lets older binaries use the same database.
+	res, err := s.db.ExecContext(ctx,
 		`INSERT INTO attestations (did, domain, rkey, dkim_selectors, relay_member, verified, last_verified, created_at, status, failure_kind, attempt_count, next_check_at, last_error)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+		 WHERE NOT EXISTS (
+			SELECT 1 FROM revoked_domain_selectors r, json_each(?) k
+			WHERE r.did = ? AND r.domain = ? AND lower(k.value) IN (r.selector, r.selector || 'r', r.selector || 'e')
+		 )
 		 ON CONFLICT(did, domain) DO UPDATE SET
 			rkey           = excluded.rkey,
 			dkim_selectors = excluded.dkim_selectors,
 			relay_member   = excluded.relay_member,
-			verified       = excluded.verified,
-			last_verified  = excluded.last_verified,
-			status         = excluded.status,
+			(verified, last_verified, status) = (
+				SELECT CASE WHEN keep_verified THEN 1 ELSE excluded.verified END,
+				       CASE WHEN keep_verified THEN attestations.last_verified ELSE excluded.last_verified END,
+				       CASE WHEN keep_verified THEN 'verified' ELSE excluded.status END
+				FROM (SELECT attestations.verified = 1 AND excluded.status = 'pending'
+				             AND attestations.rkey = excluded.rkey
+				             AND (SELECT json_group_array(value ORDER BY value) FROM json_each(attestations.dkim_selectors))
+				               = (SELECT json_group_array(value ORDER BY value) FROM json_each(excluded.dkim_selectors))
+				             AND attestations.relay_member = excluded.relay_member AS keep_verified)
+			),
 			failure_kind   = excluded.failure_kind,
 			attempt_count  = excluded.attempt_count,
 			next_check_at  = excluded.next_check_at,
@@ -376,12 +395,20 @@ func (s *Store) UpsertAttestation(ctx context.Context, a *Attestation) error {
 		a.DID, a.Domain, a.RKey, string(selectors), boolToInt(a.RelayMember),
 		boolToInt(a.Verified), formatTime(a.LastVerified), formatTime(a.CreatedAt),
 		status, a.FailureKind, a.AttemptCount, formatTime(a.NextCheckAt), a.LastError,
+		string(selectors), a.DID, a.Domain,
 	)
 	if err != nil {
 		if isDIDRevokedError(err) {
 			return ErrDIDRevoked
 		}
 		return fmt.Errorf("upsert attestation: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("upsert attestation: %w", err)
+	}
+	if n == 0 {
+		return ErrDomainRevoked
 	}
 	return nil
 }
@@ -414,6 +441,24 @@ func (s *Store) DeleteAttestationByRKey(ctx context.Context, did, rkey string) e
 	)
 	return err
 }
+
+// DeleteCheckedAttestation removes the enrollment observed before a PDS lookup.
+func (s *Store) DeleteCheckedAttestation(ctx context.Context, a *Attestation) (bool, error) {
+	selectors, err := json.Marshal(a.DKIMSelectors)
+	if err != nil {
+		return false, fmt.Errorf("marshal selectors: %w", err)
+	}
+	res, err := s.db.ExecContext(ctx,
+		`DELETE FROM attestations WHERE `+attestationMatches,
+		a.DID, a.Domain, a.RKey, string(selectors), boolToInt(a.RelayMember))
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n != 0, err
+}
+
+const attestationMatches = `did = ? AND domain = ? AND rkey = ? AND dkim_selectors = ? AND relay_member = ?`
 
 // DeleteAllAttestationsForDID removes a DID's attestations. Revocation must
 // record the deny entry first so concurrent ingest cannot recreate them.
@@ -560,10 +605,33 @@ func (s *Store) DueAttestations(ctx context.Context, now time.Time) ([]Attestati
 	return atts, rows.Err()
 }
 
-// UpdateVerificationState applies one atomic state transition to a single
-// attestation, written by the reconciler and the manual reverify path. It sets
-// every lifecycle column and keeps the legacy verified/last_verified projection
-// in lock-step with Status:
+// ErrAttestationChanged means a check's enrollment was removed or replaced.
+var ErrAttestationChanged = errors.New("attestation changed")
+
+// MarkAttestationDue schedules a check for the observed enrollment without changing its verification.
+func (s *Store) MarkAttestationDue(ctx context.Context, a *Attestation) error {
+	selectors, err := json.Marshal(a.DKIMSelectors)
+	if err != nil {
+		return fmt.Errorf("marshal selectors: %w", err)
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE attestations SET next_check_at = '' WHERE `+attestationMatches,
+		a.DID, a.Domain, a.RKey, string(selectors), boolToInt(a.RelayMember))
+	if err != nil {
+		return fmt.Errorf("mark attestation due: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("mark attestation due: %w", err)
+	}
+	if n == 0 {
+		return ErrAttestationChanged
+	}
+	return nil
+}
+
+// UpdateVerificationState applies one atomic state transition to the observed
+// attestation after a check. It sets every lifecycle column and keeps the legacy
+// verified/last_verified projection in lock-step with Status:
 //
 //   - verified = 1 and last_verified = now  ⟺  st.Status == "verified"
 //   - otherwise verified = 0 and last_verified is left untouched (we never
@@ -571,32 +639,30 @@ func (s *Store) DueAttestations(ctx context.Context, now time.Time) ([]Attestati
 //
 // failure_kind and last_error are stored verbatim; the caller is responsible
 // for clearing them on success (st.FailureKind == "" / st.LastError == "").
-func (s *Store) UpdateVerificationState(ctx context.Context, did, domain string, st VerificationState) error {
-	verified := st.Status == "verified"
-	if verified {
-		_, err := s.db.ExecContext(ctx,
-			`UPDATE attestations
-			 SET status = ?, failure_kind = ?, last_error = ?, attempt_count = ?,
-			     next_check_at = ?, verified = 1, last_verified = ?
-			 WHERE did = ? AND domain = ?`,
-			st.Status, st.FailureKind, st.LastError, st.AttemptCount,
-			formatTime(st.NextCheckAt), formatTime(time.Now().UTC()), did, domain,
-		)
-		if err != nil {
-			return fmt.Errorf("update verification state (verified): %w", err)
-		}
-		return nil
+func (s *Store) UpdateVerificationState(ctx context.Context, a *Attestation, st VerificationState) error {
+	selectors, err := json.Marshal(a.DKIMSelectors)
+	if err != nil {
+		return fmt.Errorf("marshal selectors: %w", err)
 	}
-	_, err := s.db.ExecContext(ctx,
+	verified := boolToInt(st.Status == "verified")
+	res, err := s.db.ExecContext(ctx,
 		`UPDATE attestations
 		 SET status = ?, failure_kind = ?, last_error = ?, attempt_count = ?,
-		     next_check_at = ?, verified = 0
-		 WHERE did = ? AND domain = ?`,
-		st.Status, st.FailureKind, st.LastError, st.AttemptCount,
-		formatTime(st.NextCheckAt), did, domain,
+		     next_check_at = ?, verified = ?, last_verified = CASE WHEN ? THEN ? ELSE last_verified END
+		 WHERE `+attestationMatches,
+		st.Status, st.FailureKind, st.LastError, st.AttemptCount, formatTime(st.NextCheckAt),
+		verified, verified, formatTime(time.Now().UTC()),
+		a.DID, a.Domain, a.RKey, string(selectors), boolToInt(a.RelayMember),
 	)
 	if err != nil {
 		return fmt.Errorf("update verification state: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("update verification state: %w", err)
+	}
+	if n == 0 {
+		return ErrAttestationChanged
 	}
 	return nil
 }

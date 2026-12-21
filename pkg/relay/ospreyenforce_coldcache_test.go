@@ -185,6 +185,110 @@ func TestEnforcer_LoadSnapshot_DropsExpired(t *testing.T) {
 
 // TestEnforcer_LoadSnapshot_MissingFileNoError covers first-boot:
 // no snapshot exists yet, Load should be a clean no-op.
+func TestEnforcer_SnapshotPreservesLabelExpiry(t *testing.T) {
+	dir := t.TempDir()
+	snap := filepath.Join(dir, "cache.json")
+	const did = "did:plc:expiring"
+	expires := time.Now().Add(-time.Minute).UTC()
+	detail := OspreyLabelDetail{
+		Name: "burst_warming", Reason: "warming", StartedAt: "2026-01-01T00:00:00Z",
+		ExpiresAt: expires.Format(time.RFC3339), RecoveryMode: "automatic_retry",
+	}
+
+	e1 := NewOspreyEnforcer("http://127.0.0.1:1", nil)
+	e1.SetSnapshotPath(snap)
+	e1.cache[did] = &ospreyEntry{
+		activeLabels: map[string]struct{}{"burst_warming": {}},
+		details:      map[string]OspreyLabelDetail{"burst_warming": detail},
+		expiresAt:    expires,
+		fetchedAt:    time.Now().Add(-time.Minute),
+		complete:     true,
+	}
+	if err := e1.Snapshot(); err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+
+	// Upstream no longer reports the label (it expired). A restart must not
+	// serve the expired label from the snapshot until TTL.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"labels":{}}`))
+	}))
+	defer srv.Close()
+	e2 := NewOspreyEnforcer(srv.URL, srv.Client())
+	e2.SetSnapshotPath(snap)
+	n, err := e2.LoadSnapshot()
+	if err != nil || n != 1 {
+		t.Fatalf("LoadSnapshot = %d, %v", n, err)
+	}
+	loaded := e2.cache[did]
+	if loaded == nil || !loaded.expiresAt.Equal(expires) {
+		t.Fatalf("label expiry not persisted in snapshot: %+v", loaded)
+	}
+	if got := loaded.details["burst_warming"]; got.ExpiresAt != detail.ExpiresAt || got.RecoveryMode != "automatic_retry" {
+		t.Fatalf("label detail not persisted in snapshot: %+v", loaded.details)
+	}
+	policy, err := e2.GetPolicy(context.Background(), did)
+	if err != nil || policy.HourlyLimitMultiplier != 1 {
+		t.Fatalf("expired label restored as active after restart: %+v, %v", policy, err)
+	}
+
+	// A legacy snapshot without expiry fields still loads.
+	legacy := filepath.Join(dir, "legacy.json")
+	legacyBody := `{"did:plc:legacy":{"labels":["highly_trusted"],"fetched_at":"` +
+		time.Now().UTC().Format(time.RFC3339Nano) + `"}}`
+	if err := os.WriteFile(legacy, []byte(legacyBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e3 := NewOspreyEnforcer("http://127.0.0.1:1", nil)
+	e3.SetSnapshotPath(legacy)
+	if n, err := e3.LoadSnapshot(); err != nil || n != 1 {
+		t.Fatalf("legacy LoadSnapshot = %d, %v", n, err)
+	}
+}
+
+func TestEnforcer_SnapshotPreservesPerLabelExpiries(t *testing.T) {
+	dir := t.TempDir()
+	snap := filepath.Join(dir, "cache.json")
+	const did = "did:plc:perlabel"
+	burstExpiry := time.Now().Add(2 * time.Hour).UTC()
+	trustedExpiry := time.Now().Add(time.Hour).UTC()
+
+	e1 := NewOspreyEnforcer("http://127.0.0.1:1", nil)
+	e1.SetSnapshotPath(snap)
+	e1.cache[did] = &ospreyEntry{
+		activeLabels: map[string]struct{}{"auto_suspended": {}, "burst_warming": {}, "highly_trusted": {}},
+		labelExpires: map[string]time.Time{"burst_warming": burstExpiry, "highly_trusted": trustedExpiry},
+		expiresAt:    trustedExpiry,
+		fetchedAt:    time.Now(),
+		complete:     true,
+	}
+	if err := e1.Snapshot(); err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+
+	e2 := NewOspreyEnforcer("http://127.0.0.1:1", nil)
+	e2.SetSnapshotPath(snap)
+	if n, err := e2.LoadSnapshot(); err != nil || n != 1 {
+		t.Fatalf("LoadSnapshot = %d, %v", n, err)
+	}
+	loaded := e2.cache[did]
+	if loaded == nil {
+		t.Fatalf("loaded entry missing")
+	}
+	if got := loaded.labelExpires["burst_warming"]; !got.Equal(burstExpiry) {
+		t.Fatalf("burst_warming expiry = %v, want %v", got, burstExpiry)
+	}
+	if got := loaded.labelExpires["highly_trusted"]; !got.Equal(trustedExpiry) {
+		t.Fatalf("highly_trusted expiry = %v, want %v", got, trustedExpiry)
+	}
+	if _, ok := loaded.labelExpires["auto_suspended"]; ok {
+		t.Fatalf("indefinite auto_suspended gained an expiry: %v", loaded.labelExpires)
+	}
+	if !loaded.expiresAt.Equal(trustedExpiry) {
+		t.Fatalf("expiresAt = %v, want earliest policy expiry %v", loaded.expiresAt, trustedExpiry)
+	}
+}
+
 func TestEnforcer_LoadSnapshot_MissingFileNoError(t *testing.T) {
 	e := NewOspreyEnforcer("http://127.0.0.1:1", nil)
 	e.SetSnapshotPath(filepath.Join(t.TempDir(), "does-not-exist.json"))

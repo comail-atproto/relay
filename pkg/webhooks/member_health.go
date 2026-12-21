@@ -22,6 +22,7 @@ const (
 	ReasonDomainVerified           = "domain_verified"
 	ReasonOspreyAutoSuspended      = "osprey_auto_suspended"
 	ReasonOspreyDomainSpray        = "osprey_domain_spray_suspended"
+	ReasonOspreyContentSpray       = "osprey_content_spray_extreme"
 	ReasonOspreyBurstWarming       = "osprey_burst_warming"
 	ReasonOspreyHighlyTrusted      = "osprey_highly_trusted"
 	ReasonOspreyUnavailable        = "osprey_unavailable"
@@ -213,29 +214,35 @@ func policyNotificationDetails(transition relay.PolicyTransition) (reasonCode, e
 			return ReasonOspreyAutoSuspended, "sending_restored", "No action is required."
 		}
 		return ReasonOspreyAutoSuspended, "sending_blocked", "Review your Comail status and contact support if the traffic was expected."
-	case "domain_spray_suspended":
+	case "domain_spray_suspended", "content_spray_extreme":
+		reasonCode = ReasonOspreyDomainSpray
+		blockedRemediation := "Review the recipient-domain burst and contact support if it was expected."
+		if transition.Label == "content_spray_extreme" {
+			reasonCode = ReasonOspreyContentSpray
+			blockedRemediation = "Review the repeated message traffic and contact support if it was expected."
+		}
 		if !transition.PolicyEnforced {
-			return ReasonOspreyDomainSpray, "policy_observed_unenforced", "This Osprey policy was observed but is not enforced by this relay configuration."
+			return reasonCode, "policy_observed_unenforced", "This Osprey policy was observed but is not enforced by this relay configuration."
 		}
 		if !transition.Active {
 			if !transition.PolicyStateKnown {
-				return ReasonOspreyDomainSpray, "effective_policy_unknown", "Check your Comail status before resuming sends."
+				return reasonCode, "effective_policy_unknown", "Check your Comail status before resuming sends."
 			}
 			if transition.SendingBlocked {
-				return ReasonOspreyDomainSpray, "sending_still_blocked", "Another account or safety gate still blocks sending; check your Comail status."
+				return reasonCode, "sending_still_blocked", "Another account or safety gate still blocks sending; check your Comail status."
 			}
 			if transition.AccountClass == relaystore.AccountClassEnterprise {
-				return ReasonOspreyDomainSpray, "enterprise_exception_cleared", "No action is required."
+				return reasonCode, "enterprise_exception_cleared", "No action is required."
 			}
-			return ReasonOspreyDomainSpray, "sending_restored", "No action is required."
+			return reasonCode, "sending_restored", "No action is required."
 		}
 		if !transition.SendingBlocked {
 			if !transition.PolicyStateKnown {
-				return ReasonOspreyDomainSpray, "effective_policy_unknown", "Check your Comail status to confirm whether sending is available."
+				return reasonCode, "effective_policy_unknown", "Check your Comail status to confirm whether sending is available."
 			}
-			return ReasonOspreyDomainSpray, "enterprise_exception_applied", "Sending remains available under the account's enterprise exception."
+			return reasonCode, "enterprise_exception_applied", "Sending remains available under the account's enterprise exception."
 		}
-		return ReasonOspreyDomainSpray, "sending_blocked", "Review the recipient-domain burst and contact support if it was expected."
+		return reasonCode, "sending_blocked", blockedRemediation
 	case "burst_warming":
 		if !transition.PolicyEnforced {
 			return ReasonOspreyBurstWarming, "policy_observed_unenforced", "This Osprey policy was observed but is not enforced by this relay configuration."

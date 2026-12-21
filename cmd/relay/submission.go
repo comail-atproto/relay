@@ -4,17 +4,18 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"errors"
 	"fmt"
 	"log"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/comail-atproto/comail-relay/pkg/admin"
 	"github.com/comail-atproto/comail-relay/pkg/appcontrol"
-	"github.com/comail-atproto/comail-relay/pkg/featureflags"
 	"github.com/comail-atproto/comail-relay/pkg/loghash"
 	"github.com/comail-atproto/comail-relay/pkg/osprey"
 	"github.com/comail-atproto/comail-relay/pkg/relay"
@@ -33,6 +34,7 @@ type submissionHandler struct {
 	queue        *relay.Queue
 	metrics      *relay.Metrics
 	rateLimiter  *relay.RateLimiter
+	creditPolicy *relaystore.CreditPolicy
 	labelChecker *relay.LabelChecker
 	// Verify current control of the exact sender domain at final acceptance.
 	// Do not cache positive results; each acceptance must verify again.
@@ -46,6 +48,7 @@ type submissionHandler struct {
 	// the unsigned legacy format, accepted only by a matching nil inbound signer.
 	verpSigner   *relay.VERPSigner
 	dkimDNSCache *relay.DKIMDNSCache
+	smtpDNSGate  *relay.DNSGate
 	// Check sending-domain pauses before SMTP, HTTP, and XRPC acceptance.
 	// A nil callback disables this early check; final stored policy is checked separately.
 	domainPauseCheck func(ctx context.Context, domain string) (paused bool, reason string, err error)
@@ -62,6 +65,8 @@ type submissionHandler struct {
 	inboxAliasSenders         *appcontrol.Client
 	inboxDomainSigning        *appcontrol.Client
 	inboxDomainProvisionToken string
+	// Inbox local delivery authority. Nil sends every new recipient over SMTP.
+	inboxLocalDeliveries *appcontrol.Client
 	// HTTP credential failures have a separate budget from SMTP. Throttle by
 	// RemoteAddr before expensive verification; client-supplied forwarding headers
 	// do not identify the source. A nil throttle allows requests.
@@ -318,18 +323,15 @@ func (h *submissionHandler) Lookup(ctx context.Context, did string) (*relay.Memb
 
 	domainInfos := make([]relay.DomainInfo, len(domains))
 	for i, d := range domains {
-		rsaKey, edKey, err := deserializeDKIMKeys(d.DKIMRSAPriv, d.DKIMEdPriv)
+		keys, err := relay.DKIMKeysFromStored(d.DKIMSelector, d.DKIMRSAPriv, d.DKIMEdPriv)
 		if err != nil {
 			return nil, fmt.Errorf("deserialize DKIM keys for %s/%s: %w", did, d.Domain, err)
 		}
 		domainInfos[i] = relay.DomainInfo{
-			Domain:     d.Domain,
-			APIKeyHash: d.APIKeyHash,
-			DKIMKeys: &relay.DKIMKeys{
-				Selector: d.DKIMSelector,
-				RSAPriv:  rsaKey,
-				EdPriv:   edKey,
-			},
+			Domain:              d.Domain,
+			OwnershipID:         d.OwnershipID,
+			APIKeyHash:          d.APIKeyHash,
+			DKIMKeys:            keys,
 			DKIMSelector:        d.DKIMSelector,
 			CreatedAt:           d.CreatedAt,
 			WarmStartAt:         d.WarmStartAt,
@@ -406,6 +408,9 @@ func (h *submissionHandler) sendingLimits(member *relay.AuthMember, accounting *
 // allows sends when unwired or when its lookup fails; final acceptance also
 // checks the stored domain policy.
 func (h *submissionHandler) domainPausedErr(ctx context.Context, did, domain string) error {
+	if err := h.checkInboxSendingPause(ctx, "", domain); err != nil {
+		return newSubmissionGateError(submissionGatePolicyUnavailable, 451, smtp.EnhancedCode{4, 7, 1}, "Sending is temporarily paused. Try again later.")
+	}
 	if h.domainPauseCheck == nil {
 		return nil
 	}
@@ -560,7 +565,8 @@ func (h *submissionHandler) checkWithLabelOwner(ctx context.Context, member *rel
 	}
 
 	// Unavailable or missing authorization labels block sending.
-	ok, err := h.labelChecker.CheckLabels(ctx, labelOwner, member.SendCount)
+	started := time.Now()
+	ok, cached, err := h.labelChecker.CheckLabelsWithCache(ctx, labelOwner, member.SendCount)
 	if err != nil {
 		log.Printf("label.check: did=%s result=error labeler_reachable=false error=%v", member.DID, err)
 		h.metrics.LabelerReachable.Set(0)
@@ -587,13 +593,16 @@ func (h *submissionHandler) checkWithLabelOwner(ctx context.Context, member *rel
 		h.notifySubmissionGate(ctx, member.DID, member.Domain, webhooks.ReasonLabelDenied, false)
 		return fmt.Errorf("550 sending not authorized — required labels missing")
 	}
-	log.Printf("label.check: did=%s result=ok cache_hit=false", member.DID)
+	log.Printf("label.check: did=%s result=ok cache_hit=%t elapsed_ms=%d", loghash.ForLog(member.DID), cached, time.Since(started).Milliseconds())
 	return nil
 }
 
 func policyBlockReason(policy *relay.LabelPolicy) string {
 	if policy != nil && policy.Suspended {
 		return webhooks.ReasonOspreyAutoSuspended
+	}
+	if policy != nil && policy.ContentSpraySuspended && !policy.DomainSpraySuspended {
+		return webhooks.ReasonOspreyContentSpray
 	}
 	return webhooks.ReasonOspreyDomainSpray
 }
@@ -613,7 +622,7 @@ func submissionGateCopy(reasonCode, memberStatusEndpoint string) (summary, remed
 	switch reasonCode {
 	case webhooks.ReasonDomainPaused:
 		return "Sending is blocked because this domain is paused.", "Open the domain status page to review the pause reason and restoration steps."
-	case webhooks.ReasonOspreyAutoSuspended, webhooks.ReasonOspreyDomainSpray:
+	case webhooks.ReasonOspreyAutoSuspended, webhooks.ReasonOspreyDomainSpray, webhooks.ReasonOspreyContentSpray:
 		return "Sending is blocked by an active safety policy.", "Open " + memberStatusEndpoint + " for the effective policy and contact support if the traffic was expected."
 	case webhooks.ReasonOspreyUnavailable:
 		return "Submissions are temporarily deferred because the safety check is unavailable.", "Retry in a few minutes; Comail will alert operators if the outage persists."
@@ -639,6 +648,18 @@ func submissionGateCopy(reasonCode, memberStatusEndpoint string) (summary, remed
 // already queued.
 func (h *submissionHandler) Accept(ctx context.Context, member *relay.AuthMember, from string, to []string, data []byte) error {
 	outcomes, err := h.acceptWithOutcomes(ctx, member, from, to, data, true)
+	if errors.Is(err, relaystore.ErrCreditBudgetUnavailable) {
+		// A budget-feed outage after grace expiry is temporary: defer
+		// with 451 instead of permanently bouncing a funded sender.
+		return errors.Join(err, &smtp.SMTPError{
+			Code: 451, EnhancedCode: smtp.EnhancedCode{4, 3, 0}, Message: "Credit budget temporarily unavailable; please retry",
+		})
+	}
+	if errors.Is(err, relaystore.ErrInsufficientCredits) {
+		return errors.Join(err, &smtp.SMTPError{
+			Code: 550, EnhancedCode: smtp.EnhancedCode{5, 7, 1}, Message: err.Error(),
+		})
+	}
 	if err != nil {
 		return err
 	}
@@ -722,13 +743,14 @@ func (h *submissionHandler) acceptPDSWithAccounting(ctx context.Context, member 
 	}
 	byRecipient := make(map[string]relay.DeliveryResult, len(to))
 	var byRecipientMu sync.Mutex // recipients are delivered concurrently
-	accepted, err := h.acceptWithDelivery(ctx, member, from, to, data, false, func(ctx context.Context, entry *relay.QueueEntry) error {
+	ctx = context.WithValue(ctx, pdsReleaseKey{}, &sync.Map{})
+	accepted, err := h.acceptWithDelivery(ctx, member, from, to, data, false, func(ctx context.Context, entry *relay.QueueEntry) (bool, error) {
 		result := deliver(ctx, entry)
 		result.Recipient = entry.To.Email
 		byRecipientMu.Lock()
 		byRecipient[entry.To.Email] = result
 		byRecipientMu.Unlock()
-		return nil
+		return result.Status == "sent", nil
 	}, accounting)
 	if err != nil {
 		return nil, err
@@ -826,7 +848,7 @@ const pdsDeliveryConcurrency = 4
 
 // deliverDirect records one recipient's result. A panic fails only that
 // recipient, as it did when delivery ran on the request goroutine.
-func (h *submissionHandler) deliverDirect(ctx context.Context, deliver func(context.Context, *relay.QueueEntry) error, entry *relay.QueueEntry, did string, msgID int64, newMessage bool) (err error) {
+func (h *submissionHandler) deliverDirect(ctx context.Context, deliver func(context.Context, *relay.QueueEntry) (bool, error), entry *relay.QueueEntry, did string, msgID int64, newMessage bool) (delivered bool, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			log.Printf("smtp.direct_delivery_panic: did=%s msg_id=%d panic=%v", did, msgID, recovered)
@@ -839,7 +861,7 @@ func (h *submissionHandler) deliverDirect(ctx context.Context, deliver func(cont
 			}
 			return
 		}
-		// Increment lifetime sends only after delivery starts.
+		// Count the direct delivery attempt once its callback returns a result.
 		if newMessage {
 			if incErr := h.store.IncrementSendCount(ctx, did); incErr != nil {
 				log.Printf("smtp.send_count_increment_error: did=%s msg_id=%d error=%v", did, msgID, incErr)
@@ -849,7 +871,7 @@ func (h *submissionHandler) deliverDirect(ctx context.Context, deliver func(cont
 	return deliver(ctx, entry)
 }
 
-func (h *submissionHandler) acceptWithDelivery(ctx context.Context, member *relay.AuthMember, from string, to []string, data []byte, smtpBatch bool, deliver func(context.Context, *relay.QueueEntry) error, accounting *pdsAccounting) ([]relay.RecipientOutcome, error) {
+func (h *submissionHandler) acceptWithDelivery(ctx context.Context, member *relay.AuthMember, from string, to []string, data []byte, smtpBatch bool, deliver func(context.Context, *relay.QueueEntry) (bool, error), accounting *pdsAccounting) ([]relay.RecipientOutcome, error) {
 	// Reject invalid recipient domains before quota or queue side effects on
 	// all send surfaces, including HTTP and XRPC.
 	for _, recipient := range to {
@@ -1011,6 +1033,28 @@ func (h *submissionHandler) acceptWithDelivery(ctx context.Context, member *rela
 	now := time.Now().UTC()
 	hourly, daily, accountTier, domHourly, domDaily, domainTier := h.sendingLimits(member, accounting, batchPolicy, now)
 
+	// A direct PDS attempt releases mail already accepted by Inbox. Only new
+	// Relay submissions can be charged. Whenever credit enforcement is
+	// configured, stage through the credit path so ReserveCreditUsage's
+	// transactional snapshot check at enqueue time is the single source of
+	// truth for cohort membership: a sender added to or removed from the
+	// enforced cohort during this submission is billed or left uncharged
+	// there. Senders outside the cohort proceed uncharged with no
+	// settlement row, and no earlier lookup can let a newly enforced
+	// sender bypass the reservation through the ordinary queue path.
+	billSubmission := deliver == nil && h.creditPolicy != nil && h.creditPolicy.Enforce
+
+	// needsCredit reports whether a recipient still needs a credit charge.
+	// A retried PDS recipient whose earlier batch was accepted is already
+	// paid for, even when the operation is retried after the balance ran out.
+	needsCredit := func(recipient string) bool {
+		if accounting == nil {
+			return true
+		}
+		entry, ok := accounting.entries[recipient]
+		return !ok || !entry.CreditCharged
+	}
+
 	// Reserve sending capacity at submission. A retried PDS submission charges
 	// only recipients that still have uncharged records.
 	var toCharge []string
@@ -1072,12 +1116,61 @@ func (h *submissionHandler) acceptWithDelivery(ctx context.Context, member *rela
 		}
 	}
 
+	// Reject senders with no credits (or no usable budget snapshot)
+	// before any recipient work. Recipients that later fail
+	// preparation refund their quota unit and never reach the
+	// batch, so the billed pass below checks the budget once per
+	// recipient after its insert succeeds and before any DKIM
+	// signing. The reservation inside EnqueueCreditBatch stays
+	// authoritative when submissions race.
+	// creditMessageID names the whole billed batch. The per-recipient insert
+	// records it with each queued row, and the spool stages and SQLite
+	// acceptance reuse it, so startup can tell which rows belong together.
+	var creditMessageID string
+	if billSubmission {
+		creditMessageID = "msg_" + rand.Text()
+		needsAnyCredit := false
+		for _, recipient := range deliverable {
+			if needsCredit(recipient) {
+				needsAnyCredit = true
+				break
+			}
+		}
+		// A retry whose recipients are all already charged must not be
+		// rejected by an exhausted balance: nothing new would be charged.
+		if needsAnyCredit {
+			if err := h.store.CheckCreditBudget(ctx, member.DID, 1, now, *h.creditPolicy); err != nil {
+				// No message was built, but the batch quota is already reserved:
+				// return one unit per deliverable recipient.
+				for range deliverable {
+					refundPreparationFailure()
+				}
+				if errors.Is(err, relaystore.ErrCreditBudgetUnavailable) {
+					h.metrics.MessagesRejected.WithLabelValues("credit_budget_unavailable").Inc()
+					return nil, err
+				}
+				if errors.Is(err, relaystore.ErrInsufficientCredits) {
+					h.metrics.MessagesRejected.WithLabelValues("insufficient_credits").Inc()
+					return nil, err
+				}
+				log.Printf("smtp.credit_precheck_error: did=%s error=%v", loghash.ForLog(member.DID), err)
+				return nil, newSubmissionGateError(submissionGatePolicyUnavailable, 451, smtp.EnhancedCode{4, 3, 0},
+					"Message acceptance temporarily unavailable")
+			}
+		}
+	}
+
 	// Fingerprint once before adding recipient-specific headers.
 	subject, body := extractSubjectAndBody(data)
 	contentFP := relay.ContentFingerprint(subject, body)
 
 	var bounceRouteID int64
-	if local, domain, ok := strings.Cut(from, "@"); ok && featureflags.OnFor(ctx, featureflags.ApplicationBounces, member.DID) {
+	bounceEnabled, preference, bounceErr := relay.ApplicationBounceDecision(ctx, h.store, member.DID)
+	if bounceErr != nil {
+		log.Print("application_bounce.preference_unavailable")
+	}
+	if local, domain, ok := strings.Cut(from, "@"); ok && bounceEnabled &&
+		(preference == nil || strings.EqualFold(domain, member.Domain) && (accounting == nil || !accounting.sharedSigner)) {
 		_, routeID, owner, target, routeEndpointID, found := newAliasResolver(h.accounts)(ctx, local, domain)
 		if found && owner == member.DID && target == "webhook" {
 			endpoint, err := h.store.GetInboundWebhookEndpoint(ctx, routeEndpointID, owner)
@@ -1087,55 +1180,152 @@ func (h *submissionHandler) acceptWithDelivery(ctx context.Context, member *rela
 		}
 	}
 
-	// Only runnable domains occupy a direct-delivery slot. Queued recipients
-	// remain indexes, not signed copies, and each domain stays in request order.
-	type directDelivery struct {
-		index     int
-		recipient string
-		err       error
+	var creditBatch []*relay.QueueEntry
+	// billedBatchCount counts creditBatch entries that still need a charge.
+	// Entries whose earlier attempt already charged are not part of a batch.
+	billedBatchCount := 0
+	// newMessageIDs records rows this attempt inserted. A retried PDS
+	// submission reuses rows from the earlier attempt, and those must not
+	// be counted as new sends or deleted by a later credit rejection.
+	newMessageIDs := make(map[int64]bool)
+	// preparedRecipient is the billed pass's per-recipient state
+	// between its header/insert/budget phase and its signing phase.
+	// It deliberately holds no message copy: Pass 2 rebuilds the
+	// headers one recipient at a time right before signing.
+	type preparedRecipient struct {
+		outcomeIndex int
+		recipient    string
+		verpFrom     string
+		msgID        int64
+		newMessage   bool
+		// needsCredit is false when an earlier attempt already accepted and
+		// charged this PDS recipient.
+		needsCredit bool
+		// existingStatus is the persisted row's status for a reused row.
+		existingStatus string
 	}
-	var direct []*directDelivery
-	var deliveries sync.WaitGroup
-	activeDomains := map[string]bool{}
-	completed := make(chan string, pdsDeliveryConcurrency)
-	var pending []int
-	if deliver != nil {
-		pending = make([]int, len(deliverable))
-		for index := range pending {
-			pending[index] = index
-		}
-	}
+	var prepared []preparedRecipient
 	outcomeStart := len(outcomes)
 	outcomes = append(outcomes, make([]relay.RecipientOutcome, len(deliverable))...)
+	var suppressionBypasses atomic.Int64
+	recordBypass := func(recipient string) {
+		if bypassedRecipients[strings.ToLower(strings.TrimSpace(recipient))] {
+			suppressionBypasses.Add(1)
+			log.Printf("suppression.bypassed: did=%s recipient=%s category=%s source=unsubscribe",
+				loghash.ForLog(member.DID), loghash.Recipient(recipient), category.MetricLabel())
+		}
+	}
 
-	// Collect all recipient outcomes so partial success does not cause SMTP
-	// to retry the entire batch and duplicate already queued messages.
-	for index, recipient := range deliverable {
-		if deliver != nil {
-			next := -1
-			for next < 0 {
-				if len(activeDomains) < pdsDeliveryConcurrency {
-					for position, candidate := range pending {
-						if !activeDomains[strings.ToLower(recipientDomain(deliverable[candidate]))] {
-							next = position
-							break
-						}
+	// creditRejectionError cleans up a whole-message credit rejection
+	// and returns the error submit should return for it: the credit
+	// error itself for insufficient credits or an unavailable budget,
+	// or a retryable gate error otherwise. Queued rows for every
+	// recipient in creditBatch (plus newly inserted rows in prepared
+	// and justInserted, the row inserted for the recipient whose
+	// check just failed) are deleted on a credit rejection or marked
+	// failed otherwise, staged bodies are cleared, quota units are
+	// refunded only for work with no persisted row, and the rejection
+	// metric is recorded once.
+	creditRejectionError := func(err error, justInserted, membershipRow int64, refundUnits int) error {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		creditRejected := errors.Is(err, relaystore.ErrCreditBudgetUnavailable) || errors.Is(err, relaystore.ErrInsufficientCredits)
+		queueFull := errors.Is(err, relay.ErrQueueFull)
+		// A full queue rejects before the batch enters the delivery queue,
+		// exactly like a credit rejection: delete this attempt's rows and
+		// refund the quota reserved for them.
+		preQueueRejected := creditRejected || queueFull
+		deleteOrFail := func(id int64) {
+			if preQueueRejected {
+				// The batch never entered the delivery queue, so
+				// there is no send history to keep. A failed row
+				// per recipient would let unfunded retries grow
+				// the table without consuming the refunded quota.
+				if deleteErr := h.store.DeleteRejectedMessage(cleanupCtx, id); deleteErr != nil {
+					log.Printf("smtp.delete_rejected_message_error: msg_id=%d error=%v", id, deleteErr)
+					if updateErr := h.store.UpdateMessageStatus(cleanupCtx, id, relaystore.MsgFailed, 0); updateErr != nil {
+						log.Printf("smtp.mark_failed_error: msg_id=%d error=%v", id, updateErr)
 					}
 				}
-				if next < 0 {
-					delete(activeDomains, <-completed)
-				}
+				return
 			}
-			index = pending[next]
-			pending = append(pending[:next], pending[next+1:]...)
-			recipient = deliverable[index]
+			if updateErr := h.store.UpdateMessageStatus(cleanupCtx, id, relaystore.MsgFailed, 0); updateErr != nil {
+				log.Printf("smtp.mark_failed_error: msg_id=%d error=%v", id, updateErr)
+			}
 		}
-		outcomeIndex := outcomeStart + index
-		outcome := relay.RecipientOutcome{Recipient: recipient}
-
+		cleaned := make(map[int64]bool)
+		removeRow := func(id int64) {
+			// creditBatch and prepared can name the same row;
+			// clean each row once.
+			if id == 0 || cleaned[id] {
+				return
+			}
+			cleaned[id] = true
+			deleteOrFail(id)
+		}
+		// A reused row keeps its message and spool copy: only this
+		// attempt's unaccepted batch membership is removed. Otherwise a
+		// later startup cleanup would delete the earlier attempt's live
+		// queued/failed row.
+		deleteMembership := func(id int64) {
+			if id == 0 || newMessageIDs[id] {
+				return
+			}
+			if delErr := h.store.DeleteCreditBatchMembership(cleanupCtx, id); delErr != nil {
+				log.Printf("smtp.delete_credit_membership_error: msg_id=%d error=%v", id, delErr)
+			}
+		}
+		deleteMembership(membershipRow)
+		for _, entry := range creditBatch {
+			if newMessageIDs[entry.ID] {
+				removeRow(entry.ID)
+			} else {
+				deleteMembership(entry.ID)
+			}
+			clear(entry.Data)
+		}
+		for _, item := range prepared {
+			if item.newMessage {
+				removeRow(item.msgID)
+			} else {
+				deleteMembership(item.msgID)
+			}
+		}
+		removeRow(justInserted)
+		refund := refundUnits
+		if !preQueueRejected {
+			// Rows that were persisted and marked failed keep their sending
+			// quota charge, matching the ordinary enqueue failure path.
+			// Refunding them would let retries on an unwritable spool insert
+			// unbounded failed rows for free.
+			refund = max(0, refundUnits-len(cleaned))
+		}
+		for range refund {
+			refundPreparationFailure()
+		}
+		if errors.Is(err, relaystore.ErrCreditBudgetUnavailable) {
+			h.metrics.MessagesRejected.WithLabelValues("credit_budget_unavailable").Inc()
+			return err
+		}
+		if errors.Is(err, relaystore.ErrInsufficientCredits) {
+			h.metrics.MessagesRejected.WithLabelValues("insufficient_credits").Inc()
+			return err
+		}
+		if queueFull {
+			h.metrics.MessagesRejected.WithLabelValues("queue_full").Inc()
+			return fmt.Errorf("451 delivery queue full — try again later")
+		}
+		log.Printf("smtp.credit_acceptance_error: %v", err)
+		return newSubmissionGateError(submissionGatePolicyUnavailable, 451, smtp.EnhancedCode{4, 3, 0},
+			"Message acceptance temporarily unavailable")
+	}
+	// prepareRecipientHeaders builds one recipient's VERP return path
+	// and header-stamped message copy. It reports the failing stage
+	// ("header_unsub" or "header_did") so callers can log and refund
+	// a preparation failure without retaining the copy.
+	prepareRecipientHeaders := func(recipient string) (verpFrom string, perMsgData []byte, stage string, hdrErr error) {
 		// Match the inbound verifier's HMAC key; use unsigned VERP only when
 		// no signer is configured.
-		var verpFrom string
 		if h.verpSigner != nil {
 			verpFrom = h.verpSigner.ReturnPath(member.DID, recipient, h.cfg.Domain)
 		} else {
@@ -1144,48 +1334,50 @@ func (h *submissionHandler) acceptWithDelivery(ctx context.Context, member *rela
 
 		// Generate recipient-specific unsubscribe tokens only for bulk/broadcast
 		// mail when the sender supplied neither unsubscribe header.
-		perMsgData := data
+		perMsgData = data
 		if h.unsubscriber != nil && requiresUnsub && !senderHasUnsub {
 			lu, lup := h.unsubscriber.HeaderValues(member.DID, recipient, time.Now())
-			withUnsub, hdrErr := prependListUnsubHeaders(data, lu, lup)
-			if hdrErr != nil {
-				refundPreparationFailure()
-				outcome.Err = fmt.Errorf("List-Unsubscribe header: %w", hdrErr)
-				log.Printf("smtp.recipient_failed: did=%s recipient=%s stage=header_unsub error=%v", member.DID, loghash.Recipient(recipient), hdrErr)
-				outcomes[outcomeIndex] = outcome
-				continue
+			withUnsub, err := prependListUnsubHeaders(data, lu, lup)
+			if err != nil {
+				return verpFrom, nil, "header_unsub", err
 			}
 			perMsgData = withUnsub
 		}
 		// Stamp the member DID before signing so authenticated feedback can
 		// identify the sender.
-		withDID, didHdrErr := prependHeader(perMsgData, "X-Atmos-Member-Did", member.DID)
-		if didHdrErr != nil {
-			refundPreparationFailure()
-			outcome.Err = fmt.Errorf("X-Atmos-Member-Did header: %w", didHdrErr)
-			log.Printf("smtp.recipient_failed: did=%s recipient=%s stage=header_did error=%v", member.DID, loghash.Recipient(recipient), didHdrErr)
-			outcomes[outcomeIndex] = outcome
-			continue
+		withDID, err := prependHeader(perMsgData, "X-Atmos-Member-Did", member.DID)
+		if err != nil {
+			return verpFrom, nil, "header_did", err
 		}
 		perMsgData = withDID
 
 		// Sign Feedback-ID with both keys so receivers can trust feedback routing.
 		// Collapse internal transactional categories to the public value.
 		perMsgData = relay.PrependFeedbackID(perMsgData, category.FeedbackIDValue(), member.DID, member.Domain)
+		return verpFrom, perMsgData, "", nil
+	}
 
-		// Sign each recipient's distinct headers with the member domain for
-		// DMARC alignment, then the configured operator domain for feedback.
-		// The strict signer rejects missing operator keys.
-		signer := relay.NewDualDomainSignerStrict(member.DKIMKeys, h.operatorKeys, member.Domain, h.cfg.OperatorDKIMDomain)
-		signed, signErr := signer.Sign(strings.NewReader(string(perMsgData)))
-		if signErr != nil {
+	send := func(index int, domain *relay.PDSDeliveryDomain) {
+		recipient := deliverable[index]
+		outcomeIndex := outcomeStart + index
+		outcome := relay.RecipientOutcome{Recipient: recipient}
+
+		verpFrom, perMsgData, stage, hdrErr := prepareRecipientHeaders(recipient)
+		if hdrErr != nil {
 			refundPreparationFailure()
-			outcome.Err = fmt.Errorf("DKIM sign: %w", signErr)
-			log.Printf("smtp.recipient_failed: did=%s recipient=%s stage=dkim error=%v", member.DID, loghash.Recipient(recipient), signErr)
+			if stage == "header_did" {
+				outcome.Err = fmt.Errorf("X-Atmos-Member-Did header: %w", hdrErr)
+			} else {
+				outcome.Err = fmt.Errorf("List-Unsubscribe header: %w", hdrErr)
+			}
+			log.Printf("smtp.recipient_failed: did=%s recipient=%s stage=%s error=%v", member.DID, loghash.Recipient(recipient), stage, hdrErr)
 			outcomes[outcomeIndex] = outcome
-			continue
+			return
 		}
 
+		// Insert the queued row before signing. Header preparation
+		// above already ran, so a header failure never reaches the
+		// database.
 		var msgID int64
 		if accounting != nil {
 			msgID = accounting.entries[recipient].MessageID
@@ -1194,15 +1386,14 @@ func (h *submissionHandler) acceptWithDelivery(ctx context.Context, member *rela
 		if !newMessage {
 			existing, err := h.store.GetMessage(ctx, msgID)
 			if err != nil || !h.store.MessageEnvelopeMatches(existing, member.DID, from, recipient) {
-				clear(signed)
 				outcome.Err = relaystore.ErrPDSAccountingUnavailable
 				outcomes[outcomeIndex] = outcome
-				continue
+				return
 			}
 		}
 		var insErr error
 		if newMessage {
-			msgID, insErr = h.store.InsertMessageWithBounceRoute(ctx, &relaystore.Message{
+			message := &relaystore.Message{
 				MemberDID:          member.DID,
 				FromAddr:           from,
 				ToAddr:             recipient,
@@ -1212,27 +1403,47 @@ func (h *submissionHandler) acceptWithDelivery(ctx context.Context, member *rela
 				ContentFingerprint: contentFP,
 				// Keep the sender's category claim for per-member volume analysis.
 				Category: string(category),
-			}, bounceRouteID)
-		}
-		if insErr != nil {
-			clear(signed)
-			refundPreparationFailure()
-			outcome.Err = &smtp.SMTPError{Code: 451, Message: "message acceptance temporarily unavailable"}
-			log.Printf("smtp.recipient_failed: did=%s recipient=%s stage=insert error=%v", member.DID, loghash.Recipient(recipient), insErr)
-			outcomes[outcomeIndex] = outcome
-			continue
-		}
-		if accounting != nil && newMessage {
-			if err := h.store.BindPDSMessage(ctx, accounting.actor, accounting.operation, recipient, msgID); err != nil {
-				clear(signed)
-				outcome.Err = relaystore.ErrPDSAccountingUnavailable
-				outcomes[outcomeIndex] = outcome
-				continue
+			}
+			if accounting == nil {
+				msgID, insErr = h.store.InsertMessageWithBounceRoute(ctx, message, bounceRouteID)
+			} else {
+				msgID, insErr = h.store.InsertPDSMessageWithBounceRoute(ctx, message, bounceRouteID, accounting.operation)
 			}
 		}
-		if bypassedRecipients[strings.ToLower(strings.TrimSpace(recipient))] {
-			log.Printf("suppression.bypassed: did=%s recipient=%s category=%s source=unsubscribe",
-				loghash.ForLog(member.DID), loghash.Recipient(recipient), category.MetricLabel())
+		if insErr != nil {
+			refundPreparationFailure()
+			outcome.Err = &smtp.SMTPError{Code: 451, Message: "message acceptance temporarily unavailable"}
+			if errors.Is(insErr, relaystore.ErrPDSAccountingUnavailable) {
+				outcome.Err = relaystore.ErrPDSAccountingUnavailable
+			}
+			log.Printf("smtp.recipient_failed: did=%s recipient=%s stage=insert error=%v", member.DID, loghash.Recipient(recipient), insErr)
+			outcomes[outcomeIndex] = outcome
+			return
+		}
+
+		// Sign each recipient's distinct headers with the member domain for
+		// DMARC alignment, then the configured operator domain for feedback.
+		// The strict signer rejects missing operator keys.
+		signer := relay.NewDualDomainSignerStrict(member.DKIMKeys, h.operatorKeys, member.Domain, h.cfg.OperatorDKIMDomain)
+		signed, signErr := signer.Sign(strings.NewReader(string(perMsgData)))
+		if signErr != nil {
+			if newMessage {
+				// Remove the row inserted above, preserving the
+				// no-row outcome of a signing failure.
+				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				if deleteErr := h.store.DeleteRejectedMessage(cleanupCtx, msgID); deleteErr != nil {
+					log.Printf("smtp.delete_rejected_message_error: msg_id=%d error=%v", msgID, deleteErr)
+					if updateErr := h.store.UpdateMessageStatus(cleanupCtx, msgID, relaystore.MsgFailed, 0); updateErr != nil {
+						log.Printf("smtp.mark_failed_error: msg_id=%d error=%v", msgID, updateErr)
+					}
+				}
+				cancel()
+			}
+			refundPreparationFailure()
+			outcome.Err = fmt.Errorf("DKIM sign: %w", signErr)
+			log.Printf("smtp.recipient_failed: did=%s recipient=%s stage=dkim error=%v", member.DID, loghash.Recipient(recipient), signErr)
+			outcomes[outcomeIndex] = outcome
+			return
 		}
 		outcome.MsgID = msgID
 		h.metrics.MessagesByCategory.WithLabelValues(category.MetricLabel()).Inc()
@@ -1247,19 +1458,16 @@ func (h *submissionHandler) acceptWithDelivery(ctx context.Context, member *rela
 			ScheduledFor: scheduledFor,
 		}
 		if deliver != nil {
-			job := &directDelivery{index: outcomeIndex, recipient: recipient}
-			direct = append(direct, job)
+			defer clear(signed)
+			entry.PDSDomain = domain
+			if delivered, err := h.deliverDirect(ctx, deliver, entry, member.DID, msgID, newMessage); err != nil {
+				outcome.Err = fmt.Errorf("direct.deliver: %w", err)
+				log.Printf("smtp.recipient_failed: did=%s recipient=%s stage=deliver msg_id=%d error=%v", member.DID, loghash.Recipient(recipient), msgID, err)
+			} else if delivered {
+				recordBypass(recipient)
+			}
 			outcomes[outcomeIndex] = outcome
-			domain := strings.ToLower(recipientDomain(recipient))
-			activeDomains[domain] = true
-			deliveries.Go(func() {
-				defer func() {
-					clear(signed)
-					completed <- domain
-				}()
-				job.err = h.deliverDirect(ctx, deliver, entry, member.DID, msgID, newMessage)
-			})
-			continue
+			return
 		}
 		enqErr := h.queue.Enqueue(entry)
 		if enqErr != nil {
@@ -1270,8 +1478,9 @@ func (h *submissionHandler) acceptWithDelivery(ctx context.Context, member *rela
 			outcome.Err = fmt.Errorf("queue.enqueue: %w", enqErr)
 			log.Printf("smtp.recipient_failed: did=%s recipient=%s stage=enqueue msg_id=%d error=%v", member.DID, loghash.Recipient(recipient), msgID, enqErr)
 			outcomes[outcomeIndex] = outcome
-			continue
+			return
 		}
+		recordBypass(recipient)
 
 		// Increment lifetime sends only after enqueue succeeds.
 		if newMessage {
@@ -1282,11 +1491,264 @@ func (h *submissionHandler) acceptWithDelivery(ctx context.Context, member *rela
 
 		outcomes[outcomeIndex] = outcome
 	}
-	deliveries.Wait()
-	for _, job := range direct {
-		if job.err != nil {
-			outcomes[job.index].Err = fmt.Errorf("direct.deliver: %w", job.err)
-			log.Printf("smtp.recipient_failed: did=%s recipient=%s stage=deliver msg_id=%d error=%v", member.DID, loghash.Recipient(job.recipient), outcomes[job.index].MsgID, job.err)
+	if deliver == nil {
+		if billSubmission {
+			// Pass 1: header prep, DB insert, then an incremental
+			// budget check counting only recipients inserted so
+			// far. It computes no DKIM signatures and retains no
+			// message copies, so an over-budget submission is
+			// rejected before any signing. Header and insert
+			// failures refund their quota unit here and never
+			// enter prepared, so they never consume a credit.
+			billedPreparedCount := 0
+			for index, recipient := range deliverable {
+				outcomeIndex := outcomeStart + index
+				verpFrom, _, stage, hdrErr := prepareRecipientHeaders(recipient)
+				if hdrErr != nil {
+					refundPreparationFailure()
+					outcome := relay.RecipientOutcome{Recipient: recipient}
+					if stage == "header_did" {
+						outcome.Err = fmt.Errorf("X-Atmos-Member-Did header: %w", hdrErr)
+					} else {
+						outcome.Err = fmt.Errorf("List-Unsubscribe header: %w", hdrErr)
+					}
+					log.Printf("smtp.recipient_failed: did=%s recipient=%s stage=%s error=%v", member.DID, loghash.Recipient(recipient), stage, hdrErr)
+					outcomes[outcomeIndex] = outcome
+					continue
+				}
+				var msgID int64
+				if accounting != nil {
+					msgID = accounting.entries[recipient].MessageID
+				}
+				newMessage := msgID == 0
+				var existingStatus string
+				if !newMessage {
+					existing, err := h.store.GetMessage(ctx, msgID)
+					if err != nil || !h.store.MessageEnvelopeMatches(existing, member.DID, from, recipient) {
+						outcomes[outcomeIndex] = relay.RecipientOutcome{Recipient: recipient, Err: relaystore.ErrPDSAccountingUnavailable}
+						continue
+					}
+					existingStatus = existing.Status
+				}
+				var insErr error
+				if newMessage {
+					message := &relaystore.Message{
+						MemberDID:          member.DID,
+						FromAddr:           from,
+						ToAddr:             recipient,
+						MessageID:          extractMessageID(string(data)),
+						Status:             relaystore.MsgQueued,
+						CreatedAt:          time.Now().UTC(),
+						ContentFingerprint: contentFP,
+						Category:           string(category),
+					}
+					if accounting == nil {
+						msgID, insErr = h.store.InsertCreditBatchMessageWithBounceRoute(ctx, message, bounceRouteID, creditMessageID)
+					} else {
+						msgID, insErr = h.store.InsertCreditBatchPDSMessageWithBounceRoute(ctx, message, bounceRouteID, accounting.operation, creditMessageID)
+					}
+				}
+				if insErr != nil {
+					refundPreparationFailure()
+					outcome := relay.RecipientOutcome{Recipient: recipient, Err: &smtp.SMTPError{Code: 451, Message: "message acceptance temporarily unavailable"}}
+					if errors.Is(insErr, relaystore.ErrPDSAccountingUnavailable) {
+						outcome.Err = relaystore.ErrPDSAccountingUnavailable
+					}
+					log.Printf("smtp.recipient_failed: did=%s recipient=%s stage=insert error=%v", member.DID, loghash.Recipient(recipient), insErr)
+					outcomes[outcomeIndex] = outcome
+					continue
+				}
+				if newMessage {
+					newMessageIDs[msgID] = true
+				} else if accounting != nil && !accounting.entries[recipient].CreditCharged {
+					// The earlier attempt persisted this row but never
+					// committed its credit reservation. Track it in this
+					// batch so acceptance marks it credit_charged.
+					if recErr := h.store.RecordCreditBatchMessage(ctx, msgID, creditMessageID); recErr != nil {
+						refundPreparationFailure()
+						log.Printf("smtp.recipient_failed: did=%s recipient=%s stage=credit_membership msg_id=%d error=%v",
+							member.DID, loghash.Recipient(recipient), msgID, recErr)
+						outcomes[outcomeIndex] = relay.RecipientOutcome{Recipient: recipient, Err: &smtp.SMTPError{Code: 451, Message: "message acceptance temporarily unavailable"}}
+						continue
+					}
+				}
+				needs := needsCredit(recipient)
+				if needs {
+					billedPreparedCount++
+					if cerr := h.store.CheckCreditBudget(ctx, member.DID, int64(billedPreparedCount), time.Now().UTC(), *h.creditPolicy); cerr != nil {
+						var justInserted int64
+						if newMessage {
+							justInserted = msgID
+						}
+						// Recipients before index that failed
+						// already refunded their unit; prepared
+						// rows, this recipient, and every later
+						// recipient have not been refunded yet.
+						return nil, creditRejectionError(cerr, justInserted, msgID, len(prepared)+(len(deliverable)-index))
+					}
+				}
+				prepared = append(prepared, preparedRecipient{
+					outcomeIndex:   outcomeIndex,
+					recipient:      recipient,
+					verpFrom:       verpFrom,
+					msgID:          msgID,
+					newMessage:     newMessage,
+					needsCredit:    needs,
+					existingStatus: existingStatus,
+				})
+			}
+			// Pass 2: DKIM signing. Runs only after every
+			// insertable recipient passed its budget check, so
+			// an over-budget submission never signs a copy.
+			// EnqueueCreditBatch's reservation remains the
+			// authoritative gate when submissions race: it can
+			// still reject a batch that reached signing here.
+			deleteNewRow := func(msgID int64, newMessage bool) {
+				if !newMessage {
+					return
+				}
+				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				defer cancel()
+				if deleteErr := h.store.DeleteRejectedMessage(cleanupCtx, msgID); deleteErr != nil {
+					log.Printf("smtp.delete_rejected_message_error: msg_id=%d error=%v", msgID, deleteErr)
+					if updateErr := h.store.UpdateMessageStatus(cleanupCtx, msgID, relaystore.MsgFailed, 0); updateErr != nil {
+						log.Printf("smtp.mark_failed_error: msg_id=%d error=%v", msgID, updateErr)
+					}
+				}
+			}
+			for _, item := range prepared {
+				_, perMsgData, stage, hdrErr := prepareRecipientHeaders(item.recipient)
+				if hdrErr != nil {
+					deleteNewRow(item.msgID, item.newMessage)
+					refundPreparationFailure()
+					outcome := relay.RecipientOutcome{Recipient: item.recipient}
+					if stage == "header_did" {
+						outcome.Err = fmt.Errorf("X-Atmos-Member-Did header: %w", hdrErr)
+					} else {
+						outcome.Err = fmt.Errorf("List-Unsubscribe header: %w", hdrErr)
+					}
+					log.Printf("smtp.recipient_failed: did=%s recipient=%s stage=%s error=%v", member.DID, loghash.Recipient(item.recipient), stage, hdrErr)
+					outcomes[item.outcomeIndex] = outcome
+					continue
+				}
+				signer := relay.NewDualDomainSignerStrict(member.DKIMKeys, h.operatorKeys, member.Domain, h.cfg.OperatorDKIMDomain)
+				signed, signErr := signer.Sign(strings.NewReader(string(perMsgData)))
+				if signErr != nil {
+					deleteNewRow(item.msgID, item.newMessage)
+					refundPreparationFailure()
+					outcomes[item.outcomeIndex] = relay.RecipientOutcome{Recipient: item.recipient, Err: fmt.Errorf("DKIM sign: %w", signErr)}
+					log.Printf("smtp.recipient_failed: did=%s recipient=%s stage=dkim error=%v", member.DID, loghash.Recipient(item.recipient), signErr)
+					continue
+				}
+				outcome := relay.RecipientOutcome{Recipient: item.recipient, MsgID: item.msgID}
+				h.metrics.MessagesByCategory.WithLabelValues(category.MetricLabel()).Inc()
+				entry := &relay.QueueEntry{
+					ID:           item.msgID,
+					From:         item.verpFrom,
+					To:           relay.NewRecipientFromEmail(item.recipient),
+					Data:         signed,
+					MemberDID:    member.DID,
+					SenderDomain: member.Domain,
+					ScheduledFor: scheduledFor,
+				}
+				if item.needsCredit {
+					creditBatch = append(creditBatch, entry)
+					billedBatchCount++
+					outcomes[item.outcomeIndex] = outcome
+					continue
+				}
+				// An earlier attempt already accepted and charged this PDS
+				// recipient. Never deliver it twice: a queued or delivered
+				// row just reports success, and a failed row is re-enqueued
+				// without another charge.
+				if item.existingStatus != relaystore.MsgFailed {
+					outcomes[item.outcomeIndex] = outcome
+					continue
+				}
+				if enqErr := h.queue.Enqueue(entry); enqErr != nil {
+					outcome.Err = fmt.Errorf("queue.enqueue: %w", enqErr)
+					log.Printf("smtp.recipient_failed: did=%s recipient=%s stage=enqueue msg_id=%d error=%v",
+						member.DID, loghash.Recipient(item.recipient), item.msgID, enqErr)
+				}
+				outcomes[item.outcomeIndex] = outcome
+			}
+		} else {
+			for index := range deliverable {
+				send(index, nil)
+			}
+		}
+	} else {
+		// One worker owns each domain's connection and sends its recipients in order.
+		groups := map[string][]int{}
+		var domains []string
+		for index, recipient := range deliverable {
+			domain := strings.ToLower(recipientDomain(recipient))
+			if len(groups[domain]) == 0 {
+				domains = append(domains, domain)
+			}
+			groups[domain] = append(groups[domain], index)
+		}
+		var workers sync.WaitGroup
+		slots := make(chan struct{}, pdsDeliveryConcurrency)
+		for _, domain := range domains {
+			slots <- struct{}{}
+			workers.Go(func() {
+				defer func() { <-slots }()
+				var delivery relay.PDSDeliveryDomain
+				defer delivery.Close()
+				for _, index := range groups[domain] {
+					send(index, &delivery)
+				}
+			})
+		}
+		workers.Wait()
+	}
+
+	if len(creditBatch) > 0 {
+		// Use an opaque Relay ID, independent of sender-controlled headers.
+		// All recipient entries share one durable settlement and its retries.
+		// The read-only precheck runs before any spool copy is written;
+		// the transactional reservation inside EnqueueCreditBatch stays
+		// authoritative when submissions race. Only recipients that still
+		// need a charge count against the budget.
+		if billedBatchCount == 0 {
+			// Every entry was already accepted and charged on an earlier
+			// attempt, so enqueue them without a new acceptance row.
+			for _, entry := range creditBatch {
+				if enqErr := h.queue.Enqueue(entry); enqErr != nil {
+					log.Printf("smtp.recipient_failed: did=%s recipient=%s stage=enqueue msg_id=%d error=%v",
+						member.DID, loghash.Recipient(entry.To.Email), entry.ID, enqErr)
+				}
+			}
+		} else {
+			err := h.queue.EnqueueCreditBatch(creditBatch, creditMessageID, func() error {
+				return h.store.CheckCreditBudget(ctx, member.DID, int64(billedBatchCount), time.Now().UTC(), *h.creditPolicy)
+			}, func() (bool, error) {
+				// AcceptedAt stays zero: the store stamps it after the insert
+				// acquires SQLite's writer lock, so the rollout deadline and
+				// budget checks see the time the charge actually commits.
+				return h.store.ReserveCreditUsageCharged(ctx, relaystore.CreditUsage{
+					MessageID: creditMessageID, PayerDID: member.DID,
+					RecipientCount: int64(billedBatchCount),
+				}, *h.creditPolicy)
+			})
+			if err != nil {
+				return nil, creditRejectionError(err, 0, 0, len(creditBatch))
+			}
+		}
+		for _, entry := range creditBatch {
+			// Record unsubscribe-suppression bypasses once the batch is
+			// accepted, matching the unbilled Enqueue path above.
+			recordBypass(entry.To.Email)
+			// Increment lifetime sends only for rows this attempt inserted,
+			// matching the ordinary enqueue path: a retried PDS submission
+			// reuses the earlier attempt's row.
+			if !newMessageIDs[entry.ID] {
+				continue
+			}
+			if err := h.store.IncrementSendCount(ctx, member.DID); err != nil {
+				log.Printf("smtp.send_count_increment_error: did=%s msg_id=%d error=%v", member.DID, entry.ID, err)
+			}
 		}
 	}
 
@@ -1294,9 +1756,9 @@ func (h *submissionHandler) acceptWithDelivery(ctx context.Context, member *rela
 	// recipients that failed to queue.
 	emitRelayAttemptEvent(ctx, h.store, h.ospreyEmitter, member, len(deliverable), contentFP)
 
-	// Record attempted recipients and the fingerprint. Disabled/nil Sentinel
+	// Record attempted volume and successful bypasses together. Disabled/nil Sentinel
 	// hooks are safe and do not reject accepted submissions.
-	h.sentinel.RecordSubmission(ctx, member.DID, len(deliverable), contentFP)
+	h.sentinel.RecordSubmissionWithBypasses(ctx, member.DID, len(deliverable), int(suppressionBypasses.Load()), contentFP)
 	for _, recipient := range deliverable {
 		h.sentinel.RecordRecipientAttempt(ctx, member.DID, recipient)
 	}

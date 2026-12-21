@@ -251,18 +251,18 @@ func TestLabelCheckerGraduatedCacheTTL(t *testing.T) {
 	checker := NewLabelChecker(srv.URL, &http.Client{Timeout: 5 * time.Second})
 
 	// First call — should hit the server
-	ok, err := checker.CheckLabels(context.Background(), "did:plc:cached", 0)
-	if err != nil || !ok {
-		t.Fatalf("first call: ok=%v, err=%v", ok, err)
+	ok, cached, err := checker.CheckLabelsWithCache(context.Background(), "did:plc:cached", 0)
+	if err != nil || !ok || cached {
+		t.Fatalf("first call: ok=%v, cached=%v, err=%v", ok, cached, err)
 	}
 	if calls.Load() != 1 {
 		t.Fatalf("expected 1 server call, got %d", calls.Load())
 	}
 
 	// Second call immediately — should use cache (new member, 5min TTL)
-	ok, err = checker.CheckLabels(context.Background(), "did:plc:cached", 0)
-	if err != nil || !ok {
-		t.Fatalf("cached call: ok=%v, err=%v", ok, err)
+	ok, cached, err = checker.CheckLabelsWithCache(context.Background(), "did:plc:cached", 0)
+	if err != nil || !ok || !cached {
+		t.Fatalf("cached call: ok=%v, cached=%v, err=%v", ok, cached, err)
 	}
 	if calls.Load() != 1 {
 		t.Fatalf("expected 1 server call (cached), got %d", calls.Load())

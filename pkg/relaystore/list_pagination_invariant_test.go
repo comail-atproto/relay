@@ -60,6 +60,7 @@ var listPaginationExclusions = map[string]string{
 	"CountWarmupSendsBySeed":           "config cardinality: one row per seed address of the operator-managed set (small, fixed — mirrors ListWarmupSeeds)",
 	"CountWarmupSendsByKind":           "config cardinality: one row per sending identity kind (2 fixed values: shared_platform / our_domain)",
 	"ListWarmupOurDomains":             "config cardinality: one row per enrolled member domain that has warmed (bounded by enrollment, not send growth — mirrors ListWarmupSeeds)",
+	"DomainHealthNotifications":        "bounded: one status per fixed webhook event type (4 events) for a single domain",
 
 	// --- background batch / worker (not a rendered UI list) ---
 	"DueRevocations":   "background worker: drains the revocation queue in batches",

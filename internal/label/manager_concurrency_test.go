@@ -32,7 +32,7 @@ func TestReconcileLabelsConcurrentSameDID(t *testing.T) {
 	}
 	// Mark verified so ReconcileLabels wants the labels (ReconcileLabels reads
 	// the Verified flag, not the evaluation result).
-	if err := s.UpdateVerificationState(ctx, did, "example.com", store.VerificationState{
+	if err := s.UpdateVerificationState(ctx, att, store.VerificationState{
 		Status: "verified",
 	}); err != nil {
 		t.Fatal(err)
@@ -106,7 +106,7 @@ func TestReconcileAndNegateConcurrentSameDID(t *testing.T) {
 	if err := s.UpsertAttestation(ctx, att); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.UpdateVerificationState(ctx, did, "flap.com", store.VerificationState{
+	if err := s.UpdateVerificationState(ctx, att, store.VerificationState{
 		Status: "verified",
 	}); err != nil {
 		t.Fatal(err)

@@ -10,6 +10,7 @@ import (
 	"embed"
 	"fmt"
 	"html/template"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -82,8 +83,6 @@ type MailBrandOverrides struct {
 	Palette      map[string]string
 }
 
-var mailBrandURLFields = []string{"LogoURL", "HomeURL", "DocsURL", "AccountURL"}
-
 // WithOverrides applies non-empty override values onto b and returns
 // the result, then validates. Unknown palette keys are ignored. An
 // https requirement violation or an invalid color returns an error so
@@ -124,21 +123,15 @@ func (b MailBrand) WithOverrides(o MailBrandOverrides) (MailBrand, error) {
 var cssColorRE = regexp.MustCompile(`^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$|^(black|white|red|blue|green|gray|grey|silver|maroon|navy|olive|purple|teal|yellow|orange)$`)
 
 func (b MailBrand) validate() error {
-	for _, f := range mailBrandURLFields {
-		v := ""
-		switch f {
-		case "LogoURL":
-			v = b.LogoURL
-		case "HomeURL":
-			v = b.HomeURL
-		case "DocsURL":
-			v = b.DocsURL
-		case "AccountURL":
-			v = b.AccountURL
-		}
-		u, err := url.Parse(v)
+	for _, field := range []struct{ name, val string }{
+		{"LogoURL", b.LogoURL},
+		{"HomeURL", b.HomeURL},
+		{"DocsURL", b.DocsURL},
+		{"AccountURL", b.AccountURL},
+	} {
+		u, err := url.Parse(field.val)
 		if err != nil || u.Scheme != "https" || u.Host == "" {
-			return fmt.Errorf("mail brand %s must be an absolute https URL", f)
+			return fmt.Errorf("mail brand %s must be an absolute https URL", field.name)
 		}
 	}
 	for name, v := range map[string]string{
@@ -280,32 +273,29 @@ func loadMailTemplates(overrideDir string) (*mailTemplates, error) {
 	return set, nil
 }
 
-// execHTML executes one body template into a full document string.
-func (s *mailTemplates) execHTML(name string, data any) (string, error) {
-	t := s.html[name]
-	if t == nil {
-		return "", fmt.Errorf("mail template %s not loaded", name)
-	}
+func execTemplate(t interface{ Execute(io.Writer, any) error }, name string, ctx any) (string, error) {
 	var buf bytes.Buffer
-	if err := t.Execute(&buf, mailTemplateData{Data: data, Brand: s.brand}); err != nil {
+	if err := t.Execute(&buf, ctx); err != nil {
 		return "", fmt.Errorf("execute %s: %w", name, err)
 	}
 	return buf.String(), nil
 }
 
-// renderText executes a text_*.txt template. text/template escapes
-// nothing; these bodies are plain prose whose interpolated values are
-// URLs, DIDs, domains, and dates supplied by the relay itself.
-func (s *mailTemplates) renderText(name string, data any) (string, error) {
-	t, ok := s.texts[name]
-	if !ok {
+func (s *mailTemplates) execHTML(name string, data any) (string, error) {
+	t := s.html[name]
+	if t == nil {
 		return "", fmt.Errorf("mail template %s not loaded", name)
 	}
-	var buf bytes.Buffer
-	if err := t.Execute(&buf, mailTemplateData{Data: data, Brand: s.brand}); err != nil {
-		return "", fmt.Errorf("execute %s: %w", name, err)
+	return execTemplate(t, name, mailTemplateData{Data: data, Brand: s.brand})
+}
+
+// renderText executes a plain-text system mail template with relay-supplied fields.
+func (s *mailTemplates) renderText(name string, data any) (string, error) {
+	t := s.texts[name]
+	if t == nil {
+		return "", fmt.Errorf("mail template %s not loaded", name)
 	}
-	return buf.String(), nil
+	return execTemplate(t, name, mailTemplateData{Data: data, Brand: s.brand})
 }
 
 // Existing render helpers use the embedded defaults. Operator sends use
@@ -318,62 +308,6 @@ var defaultMailTemplates = func() *mailTemplates {
 	return set
 }()
 
-func (s *mailTemplates) renderSignupVerificationHTML(d SignupVerificationData) string {
-	out, err := s.execHTML("body_signup_verification.html", d)
-	if err != nil {
-		return ""
-	}
-	return out
-}
-
-func (s *mailTemplates) renderEmailVerificationHTML(d EmailVerificationData) string {
-	out, err := s.execHTML("body_email_verification.html", d)
-	if err != nil {
-		return ""
-	}
-	return out
-}
-
-func (s *mailTemplates) renderMemberWelcomeHTML(d MemberWelcomeData) string {
-	out, err := s.execHTML("body_member_welcome.html", d)
-	if err != nil {
-		return ""
-	}
-	return out
-}
-
-func (s *mailTemplates) renderKeyRegeneratedHTML(d KeyRegeneratedData) string {
-	out, err := s.execHTML("body_key_regenerated.html", d)
-	if err != nil {
-		return ""
-	}
-	return out
-}
-
-func (s *mailTemplates) renderDeletionScheduledHTML(d DeletionScheduledData) string {
-	out, err := s.execHTML("body_deletion_scheduled.html", d)
-	if err != nil {
-		return ""
-	}
-	return out
-}
-
-func (s *mailTemplates) renderDeletionReminderHTML(d DeletionReminderData) string {
-	out, err := s.execHTML("body_deletion_reminder.html", d)
-	if err != nil {
-		return ""
-	}
-	return out
-}
-
-func (s *mailTemplates) renderDeletionExecutedHTML(d DeletionExecutedData) string {
-	out, err := s.execHTML("body_deletion_executed.html", d)
-	if err != nil {
-		return ""
-	}
-	return out
-}
-
 // SetMailTemplates installs an operator-configured template set
 // (brand + overrides) on an OpMailer. Pass nil to keep the embedded
 // defaults. Call at startup; the mailer shares the set concurrently,
@@ -385,18 +319,12 @@ func (m *OpMailer) SetMailTemplates(set *mailTemplates) {
 	}
 }
 
-// renderUnsubscribeConfirm renders the unsubscribe confirmation page
-// with the recipient contextually escaped.
+// renderUnsubscribeConfirm renders the unsubscribe confirmation page with contextual escaping.
 func (s *mailTemplates) renderUnsubscribeConfirm(recipient string) (string, error) {
-	var buf bytes.Buffer
-	err := s.html["unsubscribe_confirm.html"].Execute(&buf, struct {
+	return execTemplate(s.html["unsubscribe_confirm.html"], "unsubscribe_confirm.html", struct {
 		Brand     MailBrand
 		Recipient string
 	}{s.brand, recipient})
-	if err != nil {
-		return "", err
-	}
-	return buf.String(), nil
 }
 
 // HomeLabel keeps the default link caption while following a custom host.

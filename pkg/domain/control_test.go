@@ -7,6 +7,8 @@ import (
 	"errors"
 	"net"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 type mockTXTResolver struct {
@@ -36,9 +38,14 @@ func (r errorHandleResolver) VerifyHandle(context.Context, string, string) error
 
 type mockHandleResolver struct {
 	handles map[string]string
+	lookups int
 }
 
 func (m *mockHandleResolver) ResolveHandle(ctx context.Context, did string) (string, error) {
+	m.lookups++
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if h, ok := m.handles[did]; ok {
 		return h, nil
 	}
@@ -50,6 +57,55 @@ func (m *mockHandleResolver) VerifyHandle(_ context.Context, handle, did string)
 		return nil
 	}
 	return ErrProofAbsent
+}
+
+type stalledControlTXT struct{}
+
+func (stalledControlTXT) LookupTXT(ctx context.Context, name string) ([]string, error) {
+	if name != ControlRecordName("comail.at") {
+		return nil, &net.DNSError{Name: name, IsNotFound: true}
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestSharedDomainControlTimeoutLeavesTimeForHandle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const did = "did:plc:abc"
+		handles := &mockHandleResolver{handles: map[string]string{did: "comail.at"}}
+		v := NewSenderVerifier(handles, stalledControlTXT{})
+		ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+		defer cancel()
+		if ok, method, err := v.Verify(ctx, did, "comail.at"); err != nil || !ok || method != "handle" {
+			t.Fatalf("handle fallback: verified=%v method=%q err=%v", ok, method, err)
+		}
+
+		delete(handles.handles, did)
+		short, stop := context.WithTimeout(ctx, time.Second)
+		defer stop()
+		if ok, _, err := v.Verify(short, did, "comail.at"); ok || !errors.Is(err, ErrControlUnavailable) || short.Err() != nil {
+			t.Fatalf("no alternative proof: verified=%v err=%v parent=%v", ok, err, short.Err())
+		}
+	})
+}
+
+func TestSharedDomainUsesCurrentControlRecordBeforeHandle(t *testing.T) {
+	const did = "did:plc:abc"
+	handles := &mockHandleResolver{handles: map[string]string{did: "other.example"}}
+	name := ControlRecordName("comail.at")
+	txt := &mockTXTResolver{txt: map[string][]string{name: {"did=" + did}}}
+	v := NewSenderVerifier(handles, txt)
+	if ok, method, err := v.Verify(t.Context(), did, "comail.at"); err != nil || !ok || method != "atmos-control" || handles.lookups != 0 {
+		t.Fatalf("verified=%v method=%q err=%v handle lookups=%d", ok, method, err, handles.lookups)
+	}
+	delete(txt.txt, name)
+	if ok, _, err := v.Verify(t.Context(), did, "comail.at"); err != nil || ok || handles.lookups != 1 {
+		t.Fatalf("withdrawn proof: verified=%v err=%v handle lookups=%d", ok, err, handles.lookups)
+	}
+	handles.handles[did] = "comail.at"
+	if ok, method, err := v.Verify(t.Context(), did, "comail.at"); err != nil || !ok || method != "handle" {
+		t.Fatalf("handle fallback: verified=%v method=%q err=%v", ok, method, err)
+	}
 }
 
 func TestVerifyHandleMatch(t *testing.T) {
@@ -448,4 +504,63 @@ func TestVerifyHandleResolutionError(t *testing.T) {
 	if ok {
 		t.Error("expected no control for unknown DID")
 	}
+}
+
+type slowControlTXT struct {
+	claim   string
+	atproto string
+}
+
+func (s slowControlTXT) LookupTXT(ctx context.Context, name string) ([]string, error) {
+	if name == "_atproto.comail.at" && s.atproto != "" {
+		return []string{"did=" + s.atproto}, nil
+	}
+	if name != ControlRecordName("comail.at") {
+		return nil, &net.DNSError{Name: name, IsNotFound: true}
+	}
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-time.After(3 * time.Second):
+		return []string{"did=" + s.claim}, nil
+	}
+}
+
+func TestSharedDomainSlowControlIsOnlyProof(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+		defer cancel()
+		v := NewSenderVerifier(&mockHandleResolver{}, slowControlTXT{claim: "did:plc:abc"})
+		if ok, method, err := v.Verify(ctx, "did:plc:abc", "comail.at"); !ok || method != "atmos-control" || err != nil || ctx.Err() != nil {
+			t.Fatalf("slow control proof: verified=%v method=%q err=%v parent=%v", ok, method, err, ctx.Err())
+		}
+	})
+}
+
+func TestSharedDomainSlowLookupUsesOriginalDeadline(t *testing.T) {
+	for _, claim := range []string{"did:plc:abc", "did:plc:other"} {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+			defer cancel()
+			v := NewSenderVerifier(&mockHandleResolver{}, slowControlTXT{claim: claim})
+			ok, _, err := v.Verify(ctx, "did:plc:abc", "comail.at")
+			if err != nil || ok != (claim == "did:plc:abc") {
+				t.Fatalf("claim=%s verified=%v err=%v", claim, ok, err)
+			}
+		})
+	}
+}
+
+func TestSharedDomainConsoleUsesControlBeforeAtproto(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const did = "did:plc:abc"
+		handles := &mockHandleResolver{}
+		v := NewVerifier(handles, slowControlTXT{claim: did, atproto: did})
+		if ok, method, err := v.Verify(t.Context(), did, "comail.at"); !ok || method != "atmos-control" || err != nil {
+			t.Fatalf("both proofs valid: verified=%v method=%q err=%v", ok, method, err)
+		}
+		if handles.lookups != 0 {
+			t.Fatal("the console waited for a handle despite valid domain control")
+		}
+	})
 }

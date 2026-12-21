@@ -46,6 +46,16 @@ func TestSchemaVersion_FreshDBRecordsCurrent(t *testing.T) {
 	if !complete {
 		t.Error("fresh fully migrated DB is not marked complete")
 	}
+	if _, err := s.db.Exec(`SELECT feedback_id, delivery_id FROM complaint_deliveries LIMIT 0`); err != nil {
+		t.Fatalf("fresh complaint deliveries: %v", err)
+	}
+	if _, err := s.db.Exec(`SELECT account_status, account_status_changed_at, account_status_checked_effect_id
+		FROM member_mail_state LIMIT 0`); err != nil {
+		t.Fatalf("fresh status transition fields: %v", err)
+	}
+	if _, err := s.db.Exec(`SELECT started_at FROM member_mail_holds LIMIT 0`); err != nil {
+		t.Fatalf("fresh hold start field: %v", err)
+	}
 }
 
 func TestSchemaVersion_ReopenIsIdempotent(t *testing.T) {
@@ -70,6 +80,51 @@ func TestSchemaVersion_ReopenIsIdempotent(t *testing.T) {
 	}
 	if rows != 1 {
 		t.Errorf("schema_version row count = %d, want 1 (INSERT OR IGNORE should dedupe)", rows)
+	}
+}
+
+func TestSchemaVersion_CompletedDatabaseAddsComplaintAndStatusSchema(t *testing.T) {
+	dsn := "file:" + filepath.Join(t.TempDir(), "test.db") + "?_journal=WAL"
+	store, err := openRelayDatabase(dsn, nil, StoreOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = store.db.Exec(`DROP TABLE IF EXISTS complaint_deliveries;
+		ALTER TABLE member_mail_state DROP COLUMN account_status;
+		ALTER TABLE member_mail_state DROP COLUMN account_status_changed_at;
+		ALTER TABLE member_mail_state DROP COLUMN account_status_checked_effect_id;
+		ALTER TABLE member_mail_holds DROP COLUMN started_at;
+		INSERT INTO member_mail_state (member_did, send_count) VALUES ('did:plc:fixture', 10);
+		INSERT INTO member_mail_holds (member_did, source, reason, held_at)
+		VALUES ('did:plc:fixture', 'bounce', 'test hold', '2026-09-01T12:00:00Z')`)
+	closeErr := store.Close()
+	if err != nil || closeErr != nil {
+		t.Fatal(errors.Join(err, closeErr))
+	}
+	store, err = openRelayDatabase(dsn, nil, StoreOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if _, err := store.db.Exec(`SELECT feedback_id, delivery_id FROM complaint_deliveries LIMIT 0`); err != nil {
+		t.Fatalf("migrated complaint deliveries: %v", err)
+	}
+	var sends, checkedEffect int
+	var status, changedAt string
+	if err := store.db.QueryRow(`SELECT send_count, account_status, account_status_changed_at, account_status_checked_effect_id
+		FROM member_mail_state WHERE member_did='did:plc:fixture'`).Scan(&sends, &status, &changedAt, &checkedEffect); err != nil {
+		t.Fatal(err)
+	}
+	if sends != 10 || status != "" || changedAt != "" || checkedEffect != 0 {
+		t.Errorf("migrated state = (%d, %q, %q, %d), want (10, empty, empty, 0)", sends, status, changedAt, checkedEffect)
+	}
+	var heldAt, startedAt string
+	if err := store.db.QueryRow(`SELECT held_at, started_at FROM member_mail_holds WHERE member_did='did:plc:fixture'`).
+		Scan(&heldAt, &startedAt); err != nil {
+		t.Fatal(err)
+	}
+	if heldAt != "2026-09-01T12:00:00Z" || startedAt != "" {
+		t.Errorf("migrated hold = (%q, %q), want original update and empty start", heldAt, startedAt)
 	}
 }
 

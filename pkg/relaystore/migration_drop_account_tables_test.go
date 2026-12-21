@@ -62,11 +62,32 @@ func TestDropRelayAccountTables(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Compare only the account-table drop; Inbox columns are additive.
+		// Compare the account-table drop separately from additive migrations.
+		if err := (&Store{db: old}).migrateInboxSendingPauses(); err != nil {
+			t.Fatal(err)
+		}
 		if err := (&Store{db: old}).migrateInboxDomainClaims(); err != nil {
 			t.Fatal(err)
 		}
 		if err := (&Store{db: old}).migrateHostedMessageColumns(); err != nil {
+			t.Fatal(err)
+		}
+		if err := (&Store{db: old}).migrateApplicationBounces(); err != nil {
+			t.Fatal(err)
+		}
+		if err := (&Store{db: old}).migrateSendingSafetyAges(); err != nil {
+			t.Fatal(err)
+		}
+		if err := (&Store{db: old}).migrateComplaintDeliveries(); err != nil {
+			t.Fatal(err)
+		}
+		if err := (&Store{db: old}).migrateDKIMRotationColumns(); err != nil {
+			t.Fatal(err)
+		}
+		if err := (&Store{db: old}).migrateCreditBilling(); err != nil {
+			t.Fatal(err)
+		}
+		if err := (&Store{db: old}).migratePDSAccounting(); err != nil {
 			t.Fatal(err)
 		}
 
