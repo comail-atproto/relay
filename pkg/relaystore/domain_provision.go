@@ -33,33 +33,42 @@ func (s *Store) ProvisionDomain(ctx context.Context, did, domain, claim string, 
 	}
 	defer closeAccounts()
 
-	var oldClaim, oldDID string
-	err = tx.QueryRowContext(ctx, `SELECT ownership_id,member_did,selector,dkim_rsa_privkey,dkim_ed_privkey
-		FROM domain_mail_state WHERE domain=?`, domain).Scan(&oldClaim, &oldDID, &keys.Selector, &keys.RSA, &keys.Ed)
+	var oldClaim, oldDID, inboxClaim string
+	err = tx.QueryRowContext(ctx, `SELECT ownership_id,member_did,inbox_claim_id,selector,dkim_rsa_privkey,dkim_ed_privkey
+		FROM domain_mail_state WHERE domain=?`, domain).Scan(&oldClaim, &oldDID, &inboxClaim, &keys.Selector, &keys.RSA, &keys.Ed)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return keys, err
 	}
-	if strings.HasPrefix(oldClaim, "inbox:") {
+	if oldDID != did && (strings.HasPrefix(oldClaim, "inbox:") || inboxClaim != "") {
 		return keys, ErrAccountHandoffConflict
 	}
 	if oldClaim == claim {
 		if oldDID != did {
 			return keys, ErrAccountHandoffConflict
 		}
-		keys.RSA, err = s.decryptPrivateDKIM(keys.RSA, domain, "dkim_rsa_privkey")
-		if err != nil {
-			return keys, err
-		}
-		keys.Ed, err = s.decryptPrivateDKIM(keys.Ed, domain, "dkim_ed_privkey")
-		return keys, err
+		return s.reuseDomainSigningKeys(keys, domain)
 	}
 
-	var taken bool
-	if err := accounts.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM member_domains WHERE domain=?)", domain).Scan(&taken); err != nil {
-		return keys, err
+	var buildersOwnership, buildersDID, buildersDeleting string
+	accountErr := accounts.QueryRowContext(ctx, `SELECT ownership_id,did,deletion_operation_id FROM member_domains WHERE domain=?`, domain).
+		Scan(&buildersOwnership, &buildersDID, &buildersDeleting)
+	if accountErr != nil && !errors.Is(accountErr, sql.ErrNoRows) {
+		return keys, accountErr
 	}
-	if taken {
-		return keys, ErrAccountHandoffConflict
+	if accountErr == nil {
+		// Accounts committed a Builders enrollment. Share the row only when it
+		// is this owner's active enrollment for this claim and Inbox still
+		// holds the domain; otherwise the domain belongs to someone else.
+		if buildersDID != did || buildersDeleting != "" || inboxClaim == "" || oldDID != did || claim != buildersOwnership {
+			return keys, ErrAccountHandoffConflict
+		}
+		if keys, err = s.reuseDomainSigningKeys(keys, domain); err != nil {
+			return keys, err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE domain_mail_state SET ownership_id=? WHERE domain=?`, buildersOwnership, domain); err != nil {
+			return keys, err
+		}
+		return keys, tx.Commit()
 	}
 	if _, err := s.readAccountMemberStatus(ctx, accounts, did); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return keys, err
@@ -75,6 +84,31 @@ func (s *Store) ProvisionDomain(ctx context.Context, did, domain, claim string, 
 	digest := sha256.Sum256([]byte(token))
 	if claim != hex.EncodeToString(digest[:]) || !parseTime(expires).After(time.Now()) {
 		return keys, ErrAccountHandoffConflict
+	}
+
+	if oldDID == did && inboxClaim != "" {
+		// Inbox still holds this domain. Give the row the Builders ownership
+		// that Accounts is about to commit, but keep the Inbox claim and the
+		// existing keys. Testing the claim instead of the ownership prefix also
+		// protects a retry after an abandoned Builders enrollment.
+		if keys, err = s.reuseDomainSigningKeys(keys, domain); err != nil {
+			return keys, err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE domain_mail_state SET ownership_id=? WHERE domain=?`, claim, domain); err != nil {
+			return keys, err
+		}
+		return keys, tx.Commit()
+	}
+	if strings.HasPrefix(oldClaim, "inbox:") {
+		// The same owner already signs this domain for Inbox. Keep that active
+		// key set so neither product's published DKIM selector changes.
+		if keys, err = s.reuseDomainSigningKeys(keys, domain); err != nil {
+			return keys, err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE domain_mail_state SET ownership_id=? WHERE domain=?`, claim, domain); err != nil {
+			return keys, err
+		}
+		return keys, tx.Commit()
 	}
 
 	keys, err = generate()
@@ -98,4 +132,15 @@ func (s *Store) ProvisionDomain(ctx context.Context, did, domain, claim string, 
 		return keys, err
 	}
 	return keys, tx.Commit()
+}
+
+// reuseDomainSigningKeys returns the stored key set without rotating it.
+func (s *Store) reuseDomainSigningKeys(keys DomainSigningKeys, domain string) (DomainSigningKeys, error) {
+	var err error
+	keys.RSA, err = s.decryptPrivateDKIM(keys.RSA, domain, "dkim_rsa_privkey")
+	if err != nil {
+		return keys, err
+	}
+	keys.Ed, err = s.decryptPrivateDKIM(keys.Ed, domain, "dkim_ed_privkey")
+	return keys, err
 }

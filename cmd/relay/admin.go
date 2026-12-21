@@ -22,6 +22,7 @@ import (
 
 	"github.com/comail-atproto/comail-relay/pkg/admin"
 	"github.com/comail-atproto/comail-relay/pkg/admincontrol"
+	"github.com/comail-atproto/comail-relay/pkg/appcontrol"
 	"github.com/comail-atproto/comail-relay/pkg/config"
 	"github.com/comail-atproto/comail-relay/pkg/featureflags"
 	"github.com/comail-atproto/comail-relay/pkg/loghash"
@@ -81,13 +82,15 @@ type adminDeps struct {
 	// ospreyEnforcer is the exact policy provider used by SMTP submission;
 	// wiring it into /member/status prevents the status API from claiming an
 	// account is clear while the send path is blocked by Osprey.
-	ospreyEnforcer *relay.OspreyEnforcer
+	ospreyEnforcer       *relay.OspreyEnforcer
+	operatorSendingGates func(context.Context, string, *relay.LabelPolicy) (map[string][]appcontrol.SendingGate, error)
 	// memberSafetyPolicyCheck is the production-composed account, label, and
 	// live sender-domain authorization gate shared with queue release.
 	memberSafetyPolicyCheck func(context.Context, string, string) error
 
 	inboxDomainProvisionToken      string
 	inboxDomainProvisionAuthorizer func(context.Context, string, string, string) error
+	invalidateDKIMDNS              func(string)
 }
 
 // setupAdminServer wires the admin API + UI + mux + listener goroutine.
@@ -104,6 +107,9 @@ func setupAdminServer(deps adminDeps) (*http.Server, *admin.API, *http.ServeMux,
 
 	// Start admin API (includes /metrics endpoint)
 	adminAPI := admin.NewComplete(store, cfg.AdminToken, cfg.Domain, deps.labelChecker, deps.spfChecker)
+	if err := adminAPI.SetSupportPolicies(cfg.SupportPolicies); err != nil {
+		log.Printf("support policies rejected; community default remains active: %v", err)
+	}
 	adminAPI.SetInboxDomainProvisionToken(deps.inboxDomainProvisionToken)
 	adminAPI.SetInboxDomainProvisionAuthorizer(deps.inboxDomainProvisionAuthorizer)
 	if metrics != nil {
@@ -111,7 +117,7 @@ func setupAdminServer(deps adminDeps) (*http.Server, *admin.API, *http.ServeMux,
 	}
 	adminAPI.SetDeliveryReviewQueue(deps.queue)
 	adminAPI.SetAccountsOrigin(cfg.BuildConsoleBaseURL)
-	configureConsoleDomainPolicy(adminAPI, cfg, deps.labelChecker, deps.didResolver)
+	configureConsoleDomainPolicy(adminAPI, cfg, deps.labelChecker, deps.didResolver, deps.invalidateDKIMDNS)
 	adminAPI.SetStagingSignupFixture(cfg.IsStaging(), cfg.StagingSignupFixtureDID, stagingSignupConsoleAdmission)
 	adminAPI.SetBounceReportingService(newMemberBounceReporting(store, cfg.StateDir, cfg.Features))
 	adminAPI.SetTrustSignalProvider(deps.sentinel)
@@ -481,8 +487,14 @@ func setupAdminServer(deps adminDeps) (*http.Server, *admin.API, *http.ServeMux,
 		})
 	}
 
+	var ospreyPolicy func(context.Context, string) (*relay.LabelPolicy, error)
+	if deps.ospreyEnforcer != nil {
+		ospreyPolicy = deps.ospreyEnforcer.GetPolicyForHealth
+	}
 	return adminServer, adminAPI, adminMux, admincontrol.NewRuntime(admincontrol.RuntimeOptions{
+		Osprey: deps.ospreyEnforcer, OspreyReviewToken: os.Getenv("OSPREY_OPERATOR_TOKEN"),
 		Store: store, API: adminAPI, Queue: queue, Labels: deps.labelChecker, Warmup: ws, WarmupDomains: ownedSenderDomainsFromEnv(), Warmer: warmer, Sentinel: deps.sentinel,
+		OspreyPolicy: ospreyPolicy, SendingGates: deps.operatorSendingGates,
 		Flags: &flagsControl{overridesPath: overridesPath, auditPath: auditPath, snapshot: relayFlagSnap},
 	})
 }

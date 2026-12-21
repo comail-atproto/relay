@@ -56,15 +56,6 @@ func NewDispatcher(store AlertDeliveryStore, sender alertSender, maxAttempts int
 	}
 }
 
-// MaxAttempts reports the per-alert delivery ceiling. Exposed for
-// metrics labels and the admin endpoint's "attempts of N" rendering.
-func (d *Dispatcher) MaxAttempts() int64 {
-	if d == nil {
-		return 0
-	}
-	return d.maxAttempts
-}
-
 // RetryPassBudget caps the wall-clock RetryPass consumes inside one
 // tick. Deliberately a small fraction of the tick budget (45s by
 // default) so even a hung receiver can't starve the per-profile

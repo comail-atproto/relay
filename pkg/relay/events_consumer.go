@@ -359,16 +359,16 @@ func (c *OspreyEventConsumer) notifyPolicyTransitions(ctx context.Context, evt *
 
 	accountClass := relaystore.AccountClassStandard
 	member, err := c.store.GetMemberPolicyContext(ctx, evt.SenderDID, evt.SenderDomain)
-	if errors.Is(err, sql.ErrNoRows) {
+	memberMissing := errors.Is(err, sql.ErrNoRows)
+	if memberMissing {
 		log.Printf("relay_events.consumer.policy_member_missing: did=%s", loghash.ForLog(evt.SenderDID))
-		return nil
 	}
-	if err != nil && c.policyNotifier != nil {
+	if err != nil && !memberMissing && c.policyNotifier != nil {
 		return fmt.Errorf("load member policy context: %w", err)
 	}
 	relayStateKnown := err == nil && member != nil
 	relayBlocked := relayStateKnown && (member.Status != relaystore.StatusActive || member.DeletionPending || !member.DomainOwned || member.DomainPaused)
-	if err != nil {
+	if err != nil && !memberMissing {
 		log.Printf("relay_events.consumer.policy_member_error: did=%s error=%v", loghash.ForLog(evt.SenderDID), err)
 	} else if member != nil && member.AccountClass != "" {
 		accountClass = member.AccountClass
@@ -390,6 +390,12 @@ func (c *OspreyEventConsumer) notifyPolicyTransitions(ctx context.Context, evt *
 		if !accepted {
 			log.Printf("relay_events.consumer.policy_stale: did=%s label=%s observed_at=%s",
 				loghash.ForLog(evt.SenderDID), mutation.label, evt.EventTimestamp.Format(time.RFC3339Nano))
+			continue
+		}
+		// Inbox actors can send without a Builders account. Their mutations
+		// must still invalidate the send-policy cache, but have no Builders
+		// account state to report in member webhooks.
+		if memberMissing {
 			continue
 		}
 		policyEnforced := c.policyProjector != nil
@@ -473,12 +479,12 @@ func (c *OspreyEventConsumer) notifyPolicyTransitions(ctx context.Context, evt *
 
 func policyLabelBlocksAccount(label, accountClass string) bool {
 	return label == "auto_suspended" ||
-		(label == "domain_spray_suspended" && accountClass != relaystore.AccountClassEnterprise)
+		((label == "domain_spray_suspended" || label == "content_spray_extreme") && accountClass != relaystore.AccountClassEnterprise)
 }
 
 func effectivePolicyLabel(label string) bool {
 	switch label {
-	case "auto_suspended", "domain_spray_suspended", "burst_warming", "highly_trusted":
+	case "auto_suspended", "domain_spray_suspended", "content_spray_extreme", "complaint_received", "burst_warming", "highly_trusted":
 		return true
 	default:
 		return false

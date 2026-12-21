@@ -46,6 +46,7 @@ type Handler func(ReceivedAttestation) error
 // Consumer connects to Jetstream and filters for attestation events.
 type Consumer struct {
 	url     string
+	dialer  websocket.Dialer
 	handler Handler
 
 	mu     sync.Mutex
@@ -53,9 +54,10 @@ type Consumer struct {
 }
 
 // NewConsumer creates a Jetstream consumer.
-func NewConsumer(url string, handler Handler) *Consumer {
+func NewConsumer(url string, dialer websocket.Dialer, handler Handler) *Consumer {
 	return &Consumer{
 		url:     url,
+		dialer:  dialer,
 		handler: handler,
 	}
 }
@@ -136,22 +138,19 @@ func (c *Consumer) connect(ctx context.Context) error {
 		url += fmt.Sprintf("&cursor=%d", cur)
 	}
 
-	dialer := websocket.Dialer{
-		HandshakeTimeout: 10 * time.Second,
-	}
-	conn, _, err := dialer.DialContext(ctx, url, nil)
+	conn, _, err := c.dialer.DialContext(ctx, url, nil)
 	if err != nil {
 		return fmt.Errorf("dial: %w", err)
 	}
 	defer conn.Close()
 
-	// Close connection when context is done so ReadMessage unblocks.
-	go func() {
-		<-ctx.Done()
-		conn.WriteMessage(websocket.CloseMessage,
-			websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
+	// Stop the callback when a connection ends on its own.
+	stop := context.AfterFunc(ctx, func() {
+		conn.WriteControl(websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
 		conn.Close()
-	}()
+	})
+	defer stop()
 
 	log.Printf("connected to jetstream: %s", c.url)
 

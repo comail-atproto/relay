@@ -162,11 +162,39 @@ func newLegacyTestStoreWithOptions(t testing.TB, dsn string, key PIIKey, opts St
 		return nil, err
 	}
 	s.accountsDB = accounts
+	if err := s.migrateInboxSendingPauses(); err != nil {
+		_ = s.Close()
+		return nil, err
+	}
 	if err := s.migrateInboxDomainClaims(); err != nil {
 		_ = s.Close()
 		return nil, err
 	}
+	if err := s.migrateDKIMRotationColumns(); err != nil {
+		_ = s.Close()
+		return nil, err
+	}
 	if err := s.migrateHostedMessageColumns(); err != nil {
+		_ = s.Close()
+		return nil, err
+	}
+	if err := s.migrateApplicationBounces(); err != nil {
+		_ = s.Close()
+		return nil, err
+	}
+	if err := s.migrateComplaintDeliveries(); err != nil {
+		_ = s.Close()
+		return nil, err
+	}
+	if err := s.migrateSendingSafetyAges(); err != nil {
+		_ = s.Close()
+		return nil, err
+	}
+	if err := s.migrateCreditBilling(); err != nil {
+		_ = s.Close()
+		return nil, err
+	}
+	if err := s.migratePDSAccounting(); err != nil {
 		_ = s.Close()
 		return nil, err
 	}

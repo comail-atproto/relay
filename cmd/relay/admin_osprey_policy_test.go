@@ -16,26 +16,9 @@ import (
 )
 
 func TestAuthoritativeOspreySafetyPolicyCheckBypassesFreshClearAndFailsClosed(t *testing.T) {
-	store, err := preparedCommandStore(t)
-	if err != nil {
-		t.Fatalf("preparedCommandStore: %v", err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
 	const did = "did:plc:warmuppolicycheck12345"
 	const domain = "warmup-policy.example"
-	now := time.Now().UTC()
-	if err := relaystoretest.InsertMember(t.Context(), store, &relaystore.Member{
-		DID: did, Status: relaystore.StatusActive, AccountClass: relaystore.AccountClassStandard,
-		CreatedAt: now, UpdatedAt: now,
-	}); err != nil {
-		t.Fatalf("InsertMember: %v", err)
-	}
-	if err := relaystoretest.InsertMemberDomain(t.Context(), store, &relaystore.MemberDomain{
-		DID: did, Domain: domain, APIKeyHash: []byte("hash"), DKIMRSAPriv: []byte("rsa"),
-		DKIMEdPriv: []byte("ed"), DKIMSelector: "selector", CreatedAt: now,
-	}); err != nil {
-		t.Fatalf("InsertMemberDomain: %v", err)
-	}
+	store := newWarmupPolicyStore(t, did, domain, relaystore.AccountClassStandard)
 	var mode atomic.Int32
 	var requests atomic.Int64
 	ospreyAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -69,44 +52,9 @@ func TestAuthoritativeOspreySafetyPolicyCheckBypassesFreshClearAndFailsClosed(t 
 }
 
 func TestRelayOriginatedMemberSendLanesUseAuthoritativeOspreyPolicy(t *testing.T) {
-	tests := []struct {
-		name string
-		run  func(*relay.WarmupSender) error
-	}{
-		{name: "scheduled warmup", run: func(w *relay.WarmupSender) error {
-			_, err := w.SendOne(context.Background(), "did:plc:warmup", 0)
-			return err
-		}},
-		{name: "manual warmup batch", run: func(w *relay.WarmupSender) error {
-			_, err := w.SendBatch(context.Background(), "did:plc:warmup")
-			return err
-		}},
-		{name: "dashboard test send", run: func(w *relay.WarmupSender) error {
-			_, err := w.SendTestEmail(context.Background(), "did:plc:warmup", "forum.example", "admin@example.test")
-			return err
-		}},
-	}
-
-	for _, tt := range tests {
+	for _, tt := range warmupPolicySendLanes {
 		t.Run(tt.name, func(t *testing.T) {
-			store, err := preparedCommandStore(t)
-			if err != nil {
-				t.Fatalf("preparedCommandStore: %v", err)
-			}
-			t.Cleanup(func() { _ = store.Close() })
-			now := time.Now().UTC()
-			if err := relaystoretest.InsertMember(t.Context(), store, &relaystore.Member{
-				DID: "did:plc:warmup", Status: relaystore.StatusActive, AccountClass: relaystore.AccountClassStandard,
-				CreatedAt: now, UpdatedAt: now,
-			}); err != nil {
-				t.Fatalf("InsertMember: %v", err)
-			}
-			if err := relaystoretest.InsertMemberDomain(t.Context(), store, &relaystore.MemberDomain{
-				DID: "did:plc:warmup", Domain: "forum.example", APIKeyHash: []byte("hash"),
-				DKIMRSAPriv: []byte("rsa"), DKIMEdPriv: []byte("ed"), DKIMSelector: "selector", CreatedAt: now,
-			}); err != nil {
-				t.Fatalf("InsertMemberDomain: %v", err)
-			}
+			store := newWarmupPolicyStore(t, "did:plc:warmup", "forum.example", relaystore.AccountClassStandard)
 			var mode atomic.Int32
 			var requests atomic.Int64
 			ospreyAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -125,17 +73,7 @@ func TestRelayOriginatedMemberSendLanesUseAuthoritativeOspreyPolicy(t *testing.T
 			if policy, err := enforcer.GetPolicy(t.Context(), "did:plc:warmup"); err != nil || relay.PolicyBlocksAccount(policy, relaystore.AccountClassStandard) {
 				t.Fatalf("prime clear cache: policy=%+v err=%v", policy, err)
 			}
-			sender := relay.NewWarmupSender(relay.WarmupConfig{
-				SeedAddresses:      []string{"seed@example.test"},
-				OwnedSenderDomains: []string{"forum.example"},
-				MemberLookup: func(context.Context, string) (*relay.MemberWithDomains, error) {
-					return &relay.MemberWithDomains{
-						DID: "did:plc:warmup", Status: relaystore.StatusActive, AccountClass: relaystore.AccountClassStandard,
-						Domains: []relay.DomainInfo{{Domain: "forum.example"}},
-					}, nil
-				},
-				SafetyPolicyCheck: authoritativeMemberSafetyPolicyCheck(store, enforcer),
-			})
+			sender := newWarmupPolicySender(store, enforcer)
 
 			mode.Store(1)
 			if err := tt.run(sender); err == nil {
@@ -153,58 +91,13 @@ func TestRelayOriginatedMemberSendLanesUseAuthoritativeOspreyPolicy(t *testing.T
 }
 
 func TestRelayOriginatedMemberSendLanesReloadRelayStateWithoutOsprey(t *testing.T) {
-	tests := []struct {
-		name string
-		run  func(*relay.WarmupSender) error
-	}{
-		{name: "scheduled warmup", run: func(w *relay.WarmupSender) error {
-			_, err := w.SendOne(context.Background(), "did:plc:warmup", 0)
-			return err
-		}},
-		{name: "manual warmup batch", run: func(w *relay.WarmupSender) error {
-			_, err := w.SendBatch(context.Background(), "did:plc:warmup")
-			return err
-		}},
-		{name: "dashboard test send", run: func(w *relay.WarmupSender) error {
-			_, err := w.SendTestEmail(context.Background(), "did:plc:warmup", "forum.example", "admin@example.test")
-			return err
-		}},
-	}
-
-	for _, tt := range tests {
+	for _, tt := range warmupPolicySendLanes {
 		t.Run(tt.name, func(t *testing.T) {
-			store, err := preparedCommandStore(t)
-			if err != nil {
-				t.Fatalf("preparedCommandStore: %v", err)
-			}
-			t.Cleanup(func() { _ = store.Close() })
-			now := time.Now().UTC()
-			if err := relaystoretest.InsertMember(t.Context(), store, &relaystore.Member{
-				DID: "did:plc:warmup", Status: relaystore.StatusActive, AccountClass: relaystore.AccountClassStandard,
-				CreatedAt: now, UpdatedAt: now,
-			}); err != nil {
-				t.Fatalf("InsertMember: %v", err)
-			}
-			if err := relaystoretest.InsertMemberDomain(t.Context(), store, &relaystore.MemberDomain{
-				DID: "did:plc:warmup", Domain: "forum.example", APIKeyHash: []byte("hash"),
-				DKIMRSAPriv: []byte("rsa"), DKIMEdPriv: []byte("ed"), DKIMSelector: "selector", CreatedAt: now,
-			}); err != nil {
-				t.Fatalf("InsertMemberDomain: %v", err)
-			}
+			store := newWarmupPolicyStore(t, "did:plc:warmup", "forum.example", relaystore.AccountClassStandard)
 			if err := relaystoretest.UpdateMemberStatus(t.Context(), store, "did:plc:warmup", relaystore.StatusSuspended, "concurrent suspension"); err != nil {
 				t.Fatalf("UpdateMemberStatus: %v", err)
 			}
-			sender := relay.NewWarmupSender(relay.WarmupConfig{
-				SeedAddresses:      []string{"seed@example.test"},
-				OwnedSenderDomains: []string{"forum.example"},
-				MemberLookup: func(context.Context, string) (*relay.MemberWithDomains, error) {
-					return &relay.MemberWithDomains{
-						DID: "did:plc:warmup", Status: relaystore.StatusActive, AccountClass: relaystore.AccountClassStandard,
-						Domains: []relay.DomainInfo{{Domain: "forum.example"}},
-					}, nil
-				},
-				SafetyPolicyCheck: authoritativeMemberSafetyPolicyCheck(store, nil),
-			})
+			sender := newWarmupPolicySender(store, nil)
 			if err := tt.run(sender); err == nil {
 				t.Fatal("stale member lookup admitted send after live account suspension")
 			}
@@ -213,26 +106,9 @@ func TestRelayOriginatedMemberSendLanesReloadRelayStateWithoutOsprey(t *testing.
 }
 
 func TestRelayOriginatedPolicyUsesAccountClassReloadedAfterOsprey(t *testing.T) {
-	store, err := preparedCommandStore(t)
-	if err != nil {
-		t.Fatalf("preparedCommandStore: %v", err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
 	const did = "did:plc:warmupclassreload1234"
 	const domain = "warmup-class.example"
-	now := time.Now().UTC()
-	if err := relaystoretest.InsertMember(t.Context(), store, &relaystore.Member{
-		DID: did, Status: relaystore.StatusActive, AccountClass: relaystore.AccountClassEnterprise,
-		CreatedAt: now, UpdatedAt: now,
-	}); err != nil {
-		t.Fatalf("InsertMember: %v", err)
-	}
-	if err := relaystoretest.InsertMemberDomain(t.Context(), store, &relaystore.MemberDomain{
-		DID: did, Domain: domain, APIKeyHash: []byte("hash"), DKIMRSAPriv: []byte("rsa"),
-		DKIMEdPriv: []byte("ed"), DKIMSelector: "selector", CreatedAt: now,
-	}); err != nil {
-		t.Fatalf("InsertMemberDomain: %v", err)
-	}
+	store := newWarmupPolicyStore(t, did, domain, relaystore.AccountClassEnterprise)
 	ospreyAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		if _, err := relaystoretest.SetMemberAccountClassAudited(t.Context(), store, did, relaystore.AccountClassStandard, "test", "test", "revoke exception"); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -245,4 +121,59 @@ func TestRelayOriginatedPolicyUsesAccountClassReloadedAfterOsprey(t *testing.T) 
 	if err := check(t.Context(), did, domain); err == nil {
 		t.Fatal("stale enterprise class admitted domain-spray-blocked send after live downgrade")
 	}
+}
+
+var warmupPolicySendLanes = []struct {
+	name string
+	run  func(*relay.WarmupSender) error
+}{
+	{name: "scheduled warmup", run: func(w *relay.WarmupSender) error {
+		_, err := w.SendOne(context.Background(), "did:plc:warmup", 0)
+		return err
+	}},
+	{name: "manual warmup batch", run: func(w *relay.WarmupSender) error {
+		_, err := w.SendBatch(context.Background(), "did:plc:warmup")
+		return err
+	}},
+	{name: "dashboard test send", run: func(w *relay.WarmupSender) error {
+		_, err := w.SendTestEmail(context.Background(), "did:plc:warmup", "forum.example", "admin@example.test")
+		return err
+	}},
+}
+
+func newWarmupPolicyStore(t *testing.T, did, domain, accountClass string) *relaystore.Store {
+	t.Helper()
+	store, err := preparedCommandStore(t)
+	if err != nil {
+		t.Fatalf("preparedCommandStore: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	now := time.Now().UTC()
+	if err := relaystoretest.InsertMember(t.Context(), store, &relaystore.Member{
+		DID: did, Status: relaystore.StatusActive, AccountClass: accountClass,
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("InsertMember: %v", err)
+	}
+	if err := relaystoretest.InsertMemberDomain(t.Context(), store, &relaystore.MemberDomain{
+		DID: did, Domain: domain, APIKeyHash: []byte("hash"), DKIMRSAPriv: []byte("rsa"),
+		DKIMEdPriv: []byte("ed"), DKIMSelector: "selector", CreatedAt: now,
+	}); err != nil {
+		t.Fatalf("InsertMemberDomain: %v", err)
+	}
+	return store
+}
+
+func newWarmupPolicySender(store *relaystore.Store, enforcer *relay.OspreyEnforcer) *relay.WarmupSender {
+	return relay.NewWarmupSender(relay.WarmupConfig{
+		SeedAddresses:      []string{"seed@example.test"},
+		OwnedSenderDomains: []string{"forum.example"},
+		MemberLookup: func(context.Context, string) (*relay.MemberWithDomains, error) {
+			return &relay.MemberWithDomains{
+				DID: "did:plc:warmup", Status: relaystore.StatusActive, AccountClass: relaystore.AccountClassStandard,
+				Domains: []relay.DomainInfo{{Domain: "forum.example"}},
+			}, nil
+		},
+		SafetyPolicyCheck: authoritativeMemberSafetyPolicyCheck(store, enforcer),
+	})
 }

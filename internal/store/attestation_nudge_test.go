@@ -2,8 +2,7 @@
 
 package store
 
-// Re-upserting an attestation with event defaults must reset it to pending and
-// due now, including previously verified or backed-off rows.
+// An unchanged attestation stays verified while its recheck is due.
 
 import (
 	"context"
@@ -22,16 +21,17 @@ func TestUpsertAttestationResetsRowToDue(t *testing.T) {
 	// with a far-future next_check_at (the drift-check cadence). This is the
 	// worst case for the nudge — the reconciler would not otherwise re-check
 	// it for hours.
-	if err := s.UpsertAttestation(ctx, &Attestation{
+	att := &Attestation{
 		DID:       did,
 		Domain:    domain,
 		RKey:      domain,
 		CreatedAt: time.Now().UTC(),
-	}); err != nil {
+	}
+	if err := s.UpsertAttestation(ctx, att); err != nil {
 		t.Fatalf("seed upsert: %v", err)
 	}
 	future := time.Now().UTC().Add(6 * time.Hour)
-	if err := s.UpdateVerificationState(ctx, did, domain, VerificationState{
+	if err := s.UpdateVerificationState(ctx, att, VerificationState{
 		Status:       "verified",
 		AttemptCount: 0,
 		NextCheckAt:  future,
@@ -67,8 +67,8 @@ func TestUpsertAttestationResetsRowToDue(t *testing.T) {
 	if got == nil {
 		t.Fatal("attestation missing after nudge upsert")
 	}
-	if got.Status != "pending" {
-		t.Errorf("status after nudge = %q, want %q", got.Status, "pending")
+	if got.Status != "verified" || !got.Verified || got.LastVerified.IsZero() {
+		t.Errorf("nudge lost verification: %+v", got)
 	}
 	if !got.NextCheckAt.IsZero() {
 		t.Errorf("next_check_at after nudge = %v, want zero (due now)", got.NextCheckAt)
@@ -80,6 +80,12 @@ func TestUpsertAttestationResetsRowToDue(t *testing.T) {
 	}
 	if len(due) != 1 || due[0].Domain != domain {
 		t.Fatalf("expected the nudged row to be due, got %d rows", len(due))
+	}
+
+	mustUpsert(t, s, &Attestation{DID: did, Domain: domain, RKey: domain, DKIMSelectors: []string{"replacement"}})
+	got, err = s.GetAttestation(ctx, did, domain)
+	if err != nil || got == nil || got.Verified || got.Status != "pending" || !got.NextCheckAt.IsZero() {
+		t.Fatalf("replacement must be pending and due: %+v, %v", got, err)
 	}
 }
 

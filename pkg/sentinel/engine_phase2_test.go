@@ -74,6 +74,49 @@ func TestTickFiresBounceSurgeAndPersists(t *testing.T) {
 	}
 }
 
+func TestTransactionalBypassAlertsWithoutChangingSenderTrust(t *testing.T) {
+	s := setupStore(t)
+	ctx := t.Context()
+	const did = "did:plc:transactional-bypass"
+	insertMember(t, s, did, "bypass.example")
+	e := New(s, Config{
+		Enabled:                  true,
+		EnforcementEnabled:       true,
+		WindowDuration:           time.Hour,
+		YellowAutoResolveWindows: 2,
+	}, nil)
+	clk := &fakeClock{now: time.Date(2026, 5, 20, 14, 0, 0, 0, time.UTC)}
+	e.SetClock(clk.Now)
+	if err := s.RecordSentinelSubmissionWithBypasses(ctx, did, 60, 50, "", clk.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	e.runTick(ctx)
+
+	member, err := s.GetMember(ctx, did)
+	if err != nil || member == nil || member.Status != relaystore.StatusActive {
+		t.Errorf("member = %+v, error = %v, want active sender", member, err)
+	}
+	signal, err := e.GetTrustSignal(ctx, did)
+	if err != nil || signal == nil || signal.Tier != TierGreen || signal.AnomalyCount != 0 {
+		t.Errorf("trust signal = %+v, error = %v, want green tier with no anomalies", signal, err)
+	}
+
+	clk.Advance(time.Hour)
+	e.runTick(ctx)
+
+	profile, err := s.GetSentinelProfile(ctx, did)
+	if err != nil || profile.Tier != TierGreen || profile.CleanWindows != 1 {
+		t.Errorf("profile = %+v, error = %v, want green tier with one clean window", profile, err)
+	}
+	alerts, err := s.ListSentinelAlerts(ctx, relaystore.SentinelAlertFilter{
+		MemberDID: did, RuleName: relaystore.SentinelRuleTransactionalBypass,
+	})
+	if err != nil || len(alerts) != 1 || alerts[0].AlertTier != TierRed {
+		t.Errorf("bypass alerts = %+v, error = %v, want one red alert", alerts, err)
+	}
+}
+
 // TestRotationDeEscalatesAfterCleanWindows verifies the auto-resolve
 // counter increments correctly and a yellow sender drops to green after
 // 2 clean windows with sends.
@@ -129,11 +172,7 @@ func TestRotationDeEscalatesAfterCleanWindows(t *testing.T) {
 	}
 }
 
-// TestRotationToGreenResolvesActiveAlerts proves the green-tier
-// de-escalation hook clears the sender's active alerts so the admin
-// alert list reflects the fresh tier rather than carrying stale rows
-// forever.
-func TestRotationToGreenResolvesActiveAlerts(t *testing.T) {
+func TestRotationToGreenResolvesOnlyTierAlerts(t *testing.T) {
 	s := setupStore(t)
 	did := "did:plc:green-resolve-test-aaaaa"
 	insertMember(t, s, did, "green.example")
@@ -154,8 +193,7 @@ func TestRotationToGreenResolvesActiveAlerts(t *testing.T) {
 
 	ctx := context.Background()
 
-	// Plant a yellow profile with one clean window already and an active
-	// alert from earlier.
+	// Plant a yellow profile with one clean window and two older alerts.
 	if err := s.RecordSentinelSubmission(ctx, did, 1, "fp", clk.Now()); err != nil {
 		t.Fatalf("submission: %v", err)
 	}
@@ -165,6 +203,13 @@ func TestRotationToGreenResolvesActiveAlerts(t *testing.T) {
 	if _, err := s.InsertSentinelAlert(ctx, &relaystore.SentinelAlert{
 		MemberDID: did, AlertTier: TierYellow, RuleName: "volume_spike",
 		Summary: "old fire", MetricsJSON: "{}", ActionTaken: "logged",
+		CreatedAt: clk.Now().Add(-time.Hour),
+	}); err != nil {
+		t.Fatalf("InsertSentinelAlert: %v", err)
+	}
+	if _, err := s.InsertSentinelAlert(ctx, &relaystore.SentinelAlert{
+		MemberDID: did, AlertTier: TierYellow, RuleName: relaystore.SentinelRuleTransactionalBypass,
+		Summary: "old bypass", MetricsJSON: "{}", ActionTaken: "logged",
 		CreatedAt: clk.Now().Add(-time.Hour),
 	}); err != nil {
 		t.Fatalf("InsertSentinelAlert: %v", err)
@@ -197,8 +242,8 @@ func TestRotationToGreenResolvesActiveAlerts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListSentinelAlerts: %v", err)
 	}
-	if len(active) != 0 {
-		t.Errorf("expected zero active alerts after green de-escalation, got %d", len(active))
+	if len(active) != 1 || active[0].RuleName != relaystore.SentinelRuleTransactionalBypass {
+		t.Errorf("active alerts after recovery = %+v, want only the bypass alert", active)
 	}
 }
 

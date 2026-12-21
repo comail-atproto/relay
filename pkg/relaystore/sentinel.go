@@ -21,19 +21,22 @@ import (
 // window_* counters are incremented inline by hooks and reset by the
 // tick when the window rotates.
 type SentinelProfile struct {
-	MemberDID                string
-	EMAHourlyVolume          float64
-	EMABounceRate            float64
-	EMAComplaintRate         float64
-	EMARecipientEntropy      float64
-	EMASendHourEntropy       float64
-	WindowStart              time.Time
-	WindowSends              int64
-	WindowBounces            int64
-	WindowComplaints         int64
-	WindowUniqueFingerprints int64
-	WindowTotalFingerprints  int64
-	CompletedWindows         int64
+	MemberDID           string
+	EMAHourlyVolume     float64
+	EMABounceRate       float64
+	EMAComplaintRate    float64
+	EMARecipientEntropy float64
+	EMASendHourEntropy  float64
+	WindowStart         time.Time
+	WindowSends         int64
+	WindowBounces       int64
+	WindowComplaints    int64
+	// WindowSuppressionBypasses counts transactional sends accepted for
+	// delivery despite an unsubscribe suppression in the current window.
+	WindowSuppressionBypasses int64
+	WindowUniqueFingerprints  int64
+	WindowTotalFingerprints   int64
+	CompletedWindows          int64
 	// CleanWindows tracks consecutive completed windows (with non-zero
 	// sends) where no rules fired. Drives tier de-escalation —
 	// reset to zero on every fire, incremented at rotation when the
@@ -52,6 +55,9 @@ type SentinelProfile struct {
 var ErrSentinelProfileNotFound = errors.New("sentinel profile not found")
 
 const sentinelTierGreen = "green"
+
+// SentinelRuleTransactionalBypass is an alert-only rule.
+const SentinelRuleTransactionalBypass = "transactional_bypass"
 
 func (s *Store) migrateSentinel() error {
 	if _, err := s.db.Exec(`
@@ -183,6 +189,17 @@ func (s *Store) migrateSentinel() error {
 		}
 	}
 
+	// window_suppression_bypasses feeds the transactional_bypass alarm. It
+	// rotates with the other window counters, so it is added the same way as
+	// clean_windows for existing databases.
+	var hasSuppressionBypasses int
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('sentinel_profiles') WHERE name = 'window_suppression_bypasses'`).Scan(&hasSuppressionBypasses)
+	if hasSuppressionBypasses == 0 {
+		if _, err := s.db.Exec(`ALTER TABLE sentinel_profiles ADD COLUMN window_suppression_bypasses INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("add sentinel_profiles.window_suppression_bypasses: %w", err)
+		}
+	}
+
 	// Delivery columns on sentinel_alerts. New rows land
 	// at delivery_status='pending'; the delivery loop transitions them
 	// to 'delivered' on success or 'failed' once delivery_attempts hits
@@ -228,10 +245,15 @@ func (s *Store) migrateSentinel() error {
 	return nil
 }
 
-// RecordSentinelSubmission updates the sender profile and records the
-// message fingerprint in separate statements. Repeated fingerprints
-// share a set entry. Each send still counts toward the total.
+// RecordSentinelSubmission records attempted recipients for a batch with no bypasses.
 func (s *Store) RecordSentinelSubmission(ctx context.Context, did string, recipients int, fingerprint string, now time.Time) error {
+	return s.RecordSentinelSubmissionWithBypasses(ctx, did, recipients, 0, fingerprint, now)
+}
+
+// RecordSentinelSubmissionWithBypasses updates both counts in the same write
+// so a window snapshot always includes the matching sends. It records the
+// fingerprint separately.
+func (s *Store) RecordSentinelSubmissionWithBypasses(ctx context.Context, did string, recipients, bypasses int, fingerprint string, now time.Time) error {
 	if did == "" {
 		return errors.New("sentinel: empty did")
 	}
@@ -244,11 +266,12 @@ func (s *Store) RecordSentinelSubmission(ctx context.Context, did string, recipi
 	if _, err := s.db.ExecContext(ctx, `
 		UPDATE sentinel_profiles
 		SET window_sends = window_sends + ?,
+		    window_suppression_bypasses = window_suppression_bypasses + ?,
 		    window_total_fingerprints = window_total_fingerprints + 1,
 		    last_seen = ?,
 		    updated_at = ?
 		WHERE member_did = ?`,
-		recipients, formatTime(now), formatTime(now), did); err != nil {
+		recipients, bypasses, formatTime(now), formatTime(now), did); err != nil {
 		_ = s.recordIfBusy("update", err)
 		return fmt.Errorf("update window_sends: %w", err)
 	}
@@ -382,6 +405,7 @@ func (s *Store) GetSentinelProfile(ctx context.Context, did string) (*SentinelPr
 		SELECT member_did, ema_hourly_volume, ema_bounce_rate, ema_complaint_rate,
 		       ema_recipient_entropy, ema_send_hour_entropy,
 		       window_start, window_sends, window_bounces, window_complaints,
+		       window_suppression_bypasses,
 		       window_unique_fingerprints, window_total_fingerprints,
 		       completed_windows, clean_windows, tier, tier_changed_at,
 		       first_seen, last_seen, updated_at
@@ -392,6 +416,7 @@ func (s *Store) GetSentinelProfile(ctx context.Context, did string) (*SentinelPr
 		&p.MemberDID, &p.EMAHourlyVolume, &p.EMABounceRate, &p.EMAComplaintRate,
 		&p.EMARecipientEntropy, &p.EMASendHourEntropy,
 		&windowStart, &p.WindowSends, &p.WindowBounces, &p.WindowComplaints,
+		&p.WindowSuppressionBypasses,
 		&p.WindowUniqueFingerprints, &p.WindowTotalFingerprints,
 		&p.CompletedWindows, &p.CleanWindows, &p.Tier, &tierChangedAt,
 		&firstSeen, &lastSeen, &updatedAt,
@@ -419,6 +444,7 @@ func (s *Store) ListSentinelProfiles(ctx context.Context) ([]SentinelProfile, er
 		SELECT member_did, ema_hourly_volume, ema_bounce_rate, ema_complaint_rate,
 		       ema_recipient_entropy, ema_send_hour_entropy,
 		       window_start, window_sends, window_bounces, window_complaints,
+		       window_suppression_bypasses,
 		       window_unique_fingerprints, window_total_fingerprints,
 		       completed_windows, clean_windows, tier, tier_changed_at,
 		       first_seen, last_seen, updated_at
@@ -435,6 +461,7 @@ func (s *Store) ListSentinelProfiles(ctx context.Context) ([]SentinelProfile, er
 			&p.MemberDID, &p.EMAHourlyVolume, &p.EMABounceRate, &p.EMAComplaintRate,
 			&p.EMARecipientEntropy, &p.EMASendHourEntropy,
 			&windowStart, &p.WindowSends, &p.WindowBounces, &p.WindowComplaints,
+			&p.WindowSuppressionBypasses,
 			&p.WindowUniqueFingerprints, &p.WindowTotalFingerprints,
 			&p.CompletedWindows, &p.CleanWindows, &p.Tier, &tierChangedAt,
 			&firstSeen, &lastSeen, &updatedAt,
@@ -476,9 +503,10 @@ type RotatedSentinelWindow struct {
 	// write carry into the new window rather than being lost.
 	// Callers MUST pass the snapshot values;
 	// leaving them zero carries the whole window forward.
-	ObservedSends      int64
-	ObservedBounces    int64
-	ObservedComplaints int64
+	ObservedSends               int64
+	ObservedBounces             int64
+	ObservedComplaints          int64
+	ObservedSuppressionBypasses int64
 }
 
 // RotateSentinelWindow persists post-rotation EMAs, subtracts the
@@ -520,6 +548,7 @@ func (s *Store) RotateSentinelWindow(ctx context.Context, r RotatedSentinelWindo
 		    window_sends = MAX(0, window_sends - ?),
 		    window_bounces = MAX(0, window_bounces - ?),
 		    window_complaints = MAX(0, window_complaints - ?),
+		    window_suppression_bypasses = MAX(0, window_suppression_bypasses - ?),
 		    window_unique_fingerprints = 0,
 		    window_total_fingerprints = 0,
 		    completed_windows = ?,
@@ -530,6 +559,7 @@ func (s *Store) RotateSentinelWindow(ctx context.Context, r RotatedSentinelWindo
 		r.EMARecipientEntropy, r.EMASendHourEntropy,
 		formatTime(r.NewWindowStart),
 		r.ObservedSends, r.ObservedBounces, r.ObservedComplaints,
+		r.ObservedSuppressionBypasses,
 		r.CompletedWindows, r.CleanWindows,
 		formatTime(r.UpdatedAt), r.MemberDID); err != nil {
 		_ = s.recordIfBusy("update", err)

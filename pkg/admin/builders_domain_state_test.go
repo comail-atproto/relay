@@ -11,6 +11,8 @@ import (
 
 	"github.com/comail-atproto/comail-relay/pkg/dns"
 	"github.com/comail-atproto/comail-relay/pkg/relay"
+	"github.com/comail-atproto/comail-relay/pkg/relaystore"
+	"github.com/comail-atproto/comail-relay/pkg/relaystore/relaystoretest"
 	"github.com/comail-atproto/comail-relay/pkg/sessions"
 )
 
@@ -65,6 +67,48 @@ func TestBuildersDomainStateKeepsSigningKeysPrivate(t *testing.T) {
 		for _, name := range []string{"DKIMRSAPriv", "DKIMEdPriv", "APIKeyHash", "PRIVATE KEY"} {
 			if strings.Contains(result.Body.String(), name) {
 				t.Fatalf("leaked %s", name)
+			}
+		}
+	}
+}
+
+func TestBuildersDMARCRecommendation(t *testing.T) {
+	api, store, _, token := newBuildersInboundAPI(t)
+	memberDomain := &relaystore.MemberDomain{
+		DID: inboundOwnerDID, Domain: "reports.test", ContactEmail: "owner@reports.test",
+		APIKeyHash: []byte("hash"), DKIMRSAPriv: []byte("rsa"), DKIMEdPriv: []byte("ed"), DKIMSelector: "sel",
+	}
+	if err := relaystoretest.InsertMemberDomain(t.Context(), store, memberDomain); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ domain, rua string }{
+		{inboundDomain, "mailto:postmaster@atmos.email"},
+		{"reports.test", "mailto:owner@reports.test,mailto:postmaster@atmos.email"},
+	} {
+		want := "v=DMARC1; p=reject; adkim=r; aspf=r; rua=" + tc.rua
+		for _, route := range []string{"console-state", "verify-state"} {
+			request := buildersInboundRequest("GET", "/builders/v1/admin/account/domain/"+tc.domain+"/"+route, token, "inbound-browser", "")
+			response := httptest.NewRecorder()
+			api.ServeHTTP(response, request)
+			if response.Code != 200 {
+				t.Fatalf("%s: %d %s", route, response.Code, response.Body.String())
+			}
+			var body struct {
+				DMARCValue string
+				Records    VerifyStateRecords
+			}
+			if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+				t.Fatal(err)
+			}
+			value := body.DMARCValue
+			if route == "verify-state" {
+				if body.Records.DMARC == nil {
+					t.Fatalf("%s: missing DMARC record", tc.domain)
+				}
+				value = body.Records.DMARC.ExpectedValue
+			}
+			if value != want {
+				t.Errorf("%s %s = %q, want %q", tc.domain, route, value, want)
 			}
 		}
 	}

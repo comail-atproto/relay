@@ -216,15 +216,3 @@ func checkAndIncrementSendRates(ctx context.Context, tx *sql.Tx, did, domain str
 	}
 	return nil
 }
-
-// CleanupOldDomainRateCounters deletes windows starting before the cutoff.
-func (s *Store) CleanupOldDomainRateCounters(ctx context.Context, before time.Time) (int64, error) {
-	res, err := s.db.ExecContext(ctx,
-		`DELETE FROM domain_rate_counters WHERE window_start < ?`,
-		formatTime(before),
-	)
-	if err != nil {
-		return 0, err
-	}
-	return res.RowsAffected()
-}

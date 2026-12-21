@@ -11,27 +11,15 @@ import (
 	"time"
 )
 
-// CertReloader serves TLS certificates from disk with mtime-based
-// reload. Plug it into a *tls.Config via the GetCertificate callback;
-// the underlying cert is automatically refreshed when ACME (or any
-// other process) replaces the files on disk.
-//
-// Without this, every cert renewal forced a full relay restart via
-// systemd's reloadServices hook — dropping in-flight SMTP/HTTP
-// sessions and triggering a spool-reload race. The
-// GetCertificate callback is invoked per TLS handshake, which is
-// many orders of magnitude cheaper than a process restart.
-//
-// Concurrency: safe for concurrent handshakes. Cert reads are
-// serialized via a mutex; the cached *tls.Certificate is shared
-// across all callers.
+// CertReloader serves TLS certificates from disk with mtime-based reload via
+// tls.Config.GetCertificate so certificate renewals take effect without
+// restarting in-flight SMTP or HTTP sessions. Safe for concurrent handshakes.
 type CertReloader struct {
 	certPath string
 	keyPath  string
 
 	mu        sync.RWMutex
 	cert      *tls.Certificate
-	loadedAt  time.Time
 	certMtime time.Time
 	keyMtime  time.Time
 }
@@ -111,19 +99,10 @@ func (r *CertReloader) reload() error {
 	}
 	r.mu.Lock()
 	r.cert = &cert
-	r.loadedAt = time.Now()
 	r.certMtime = cs.ModTime()
 	r.keyMtime = ks.ModTime()
 	r.mu.Unlock()
 	log.Printf("cert.reload: loaded cert=%s key=%s mtime=%s",
 		r.certPath, r.keyPath, cs.ModTime().Format(time.RFC3339))
 	return nil
-}
-
-// LoadedAt returns the wall-clock time of the most recent successful
-// reload. Used by metrics + the cert-age dashboard panel.
-func (r *CertReloader) LoadedAt() time.Time {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return r.loadedAt
 }

@@ -645,7 +645,11 @@ func TestSendMessageLexicon_FamilyConventions(t *testing.T) {
 		Lexicon int    `json:"lexicon"`
 		ID      string `json:"id"`
 		Defs    map[string]struct {
-			Type  string `json:"type"`
+			Type   string `json:"type"`
+			Errors []struct {
+				Name        string `json:"name"`
+				Description string `json:"description"`
+			} `json:"errors"`
 			Input *struct {
 				Encoding string `json:"encoding"`
 				Schema   struct {
@@ -700,5 +704,17 @@ func TestSendMessageLexicon_FamilyConventions(t *testing.T) {
 		if !found {
 			t.Errorf("input.schema.required missing %q", field)
 		}
+	}
+	// Credit errors pass through from the send pipeline: HTTP 402 for an
+	// unfunded sender and HTTP 503 when the credit budget is unavailable.
+	errorDescriptions := make(map[string]string, len(main.Errors))
+	for _, lexErr := range main.Errors {
+		errorDescriptions[lexErr.Name] = lexErr.Description
+	}
+	if _, ok := errorDescriptions["INSUFFICIENT_CREDITS"]; !ok {
+		t.Error("errors missing INSUFFICIENT_CREDITS (HTTP 402 from the send pipeline)")
+	}
+	if desc, ok := errorDescriptions["TEMPORARILY_UNAVAILABLE"]; !ok || !strings.Contains(desc, "credit budget") {
+		t.Errorf("TEMPORARILY_UNAVAILABLE must cover credit-budget outages, got %q", desc)
 	}
 }

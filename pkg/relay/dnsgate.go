@@ -46,6 +46,15 @@ func NewDNSGate(cfg DNSGateConfig) *DNSGate {
 	}
 }
 
+// CheckDomain checks the two DKIM selectors registered for a sending domain.
+func (g *DNSGate) CheckDomain(ctx context.Context, domain *DomainInfo) error {
+	var selectors []string
+	if domain.DKIMSelector != "" {
+		selectors = []string{domain.DKIMSelector + "r", domain.DKIMSelector + "e"}
+	}
+	return g.Check(ctx, domain.Domain, selectors)
+}
+
 // Check verifies DNS records for the domain. Returns nil if sending is allowed,
 // or an error describing why DNS verification failed.
 //

@@ -21,6 +21,7 @@ import (
 	"github.com/comail-atproto/comail-relay/pkg/dns"
 
 	"github.com/gorilla/websocket"
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 // Startup calls RequireAdminToken before mounting admin routes. Empty or
@@ -357,9 +358,12 @@ func (t *rewriteTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 
 // -- Test mocks --
 
-type passDNS struct{}
+type passDNS struct{ before func(domain string) }
 
 func (p *passDNS) Verify(ctx context.Context, domain string, selectors []string) dns.Result {
+	if p.before != nil {
+		p.before(domain)
+	}
 	return dns.Result{MX: true, SPF: true, DKIM: true, DMARC: true}
 }
 
@@ -631,5 +635,162 @@ func TestRevokeEndpoint_Idempotent(t *testing.T) {
 	json.NewDecoder(w.Body).Decode(&resp)
 	if resp.AttestationsDeleted != 0 {
 		t.Errorf("unknown DID: attestations_deleted=%d, want 0", resp.AttestationsDeleted)
+	}
+}
+
+func TestDomainRevocationKeepsSiblingAndRejectsReplay(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.New(t.TempDir() + "/labels.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	key := t.TempDir() + "/key"
+	if err := label.GenerateKey(key); err != nil {
+		t.Fatal(err)
+	}
+	signer, err := label.NewSigner(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dnsCheck := &passDNS{}
+	mgr := label.NewManager(signer, st, dnsCheck, &passDomain{method: "handle"})
+	const did = "did:plc:aaaaaaaaaaaaaaaayrhlgdoj"
+	event := func(domain, selector string) {
+		t.Helper()
+		if err := handleAttestation(ctx, st, mgr, jetstream.ReceivedAttestation{Operation: "create", DID: did, RKey: domain, Domain: domain, DKIMSelectors: []string{selector + "r", selector + "e"}, RelayMember: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	event("one.test", "old")
+	event("two.test", "other")
+	handler := newLabelerHandler(server.New(st, signer.DID()), prometheus.NewRegistry(), http.NotFoundHandler(), http.NotFoundHandler(), &revoker{store: st, manager: mgr, adminToken: "secret"}, http.NotFoundHandler())
+	revoke := func(domain, selector string) {
+		t.Helper()
+		req := httptest.NewRequest("POST", "/admin/revoke-domain?did="+did+"&domain="+domain+"&selector="+selector, nil)
+		req.Header.Set("Authorization", "Bearer secret")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != 200 {
+			t.Fatalf("revoke %s: %d %s", domain, w.Code, w.Body.String())
+		}
+	}
+	dnsCheck.before = func(string) {
+		revoke("one.test", "old")
+		active, err := st.GetActiveLabelsForDID(ctx, did)
+		if err != nil || len(active) != 2 {
+			t.Fatalf("sibling labels during recheck: %+v, %v", active, err)
+		}
+	}
+	if err := handleAttestation(ctx, st, mgr, jetstream.ReceivedAttestation{
+		Operation: "update", DID: did, RKey: "two.test", Domain: "two.test", DKIMSelectors: []string{"othere", "otherr"}, RelayMember: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dnsCheck.before = nil
+	for _, value := range []string{"clean-sender", "other-did-label"} {
+		_, err := st.InsertLabel(ctx, &store.Label{Src: signer.DID(), URI: did, Val: value, Cts: time.Now().UTC().Format(time.RFC3339), Sig: []byte("sig"), RawCBOR: []byte("raw")})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	revoke("one.test", "old")
+	event("one.test", "old")
+	if err := handleAttestation(ctx, st, mgr, jetstream.ReceivedAttestation{Operation: "delete", DID: did, RKey: "one.test"}); err != nil {
+		t.Fatal(err)
+	}
+	atts, err := st.GetAttestationsForDID(ctx, did)
+	if err != nil || len(atts) != 1 || atts[0].Domain != "two.test" {
+		t.Fatalf("remaining attestations %+v: %v", atts, err)
+	}
+	labels, err := st.GetActiveLabelsForDID(ctx, did)
+	if err != nil || len(labels) != 4 {
+		t.Fatalf("sibling labels %+v: %v", labels, err)
+	}
+	revoke("two.test", "other")
+	revoke("two.test", "other")
+	history, err := st.GetLabelsSince(ctx, 0, 20)
+	if err != nil || len(history) != 7 {
+		t.Fatalf("label history %+v: %v", history, err)
+	}
+	labels, err = st.GetActiveLabelsForDID(ctx, did)
+	if err != nil || len(labels) != 1 || labels[0].Val != "other-did-label" {
+		t.Fatalf("unrelated DID label lost: %+v %v", labels, err)
+	}
+	event("one.test", "new")
+	revoke("one.test", "old")
+	event("one.test", "old")
+	labels, err = st.GetActiveLabelsForDID(ctx, did)
+	if err != nil || len(labels) != 2 {
+		t.Fatalf("re-enrolled labels %+v: %v", labels, err)
+	}
+}
+
+func TestManualReverifyKeepsSiblingLabels(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.New(t.TempDir() + "/labels.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	key := t.TempDir() + "/key"
+	if err := label.GenerateKey(key); err != nil {
+		t.Fatal(err)
+	}
+	signer, err := label.NewSigner(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dnsCheck := &passDNS{}
+	mgr := label.NewManager(signer, st, dnsCheck, &passDomain{method: "handle"})
+	const did = "did:plc:aaaaaaaaaaaaaaaayrhlgdoj"
+	const siblingDomain = "sibling.test"
+	for _, domain := range []string{"removed.test", siblingDomain} {
+		att := &store.Attestation{
+			DID: did, RKey: domain, Domain: domain, DKIMSelectors: []string{"signer"},
+			RelayMember: true, NextCheckAt: time.Now().Add(time.Hour),
+		}
+		if err := st.UpsertAttestation(ctx, att); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := mgr.ProcessAttestation(ctx, att); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sibling, err := st.GetAttestation(ctx, did, siblingDomain)
+	if err != nil || sibling == nil {
+		t.Fatalf("get sibling: %+v, %v", sibling, err)
+	}
+	dnsCheck.before = func(domain string) {
+		if domain != siblingDomain {
+			return
+		}
+		if err := mgr.RevokeDomain(ctx, did, "removed.test", "signer"); err != nil {
+			t.Fatal(err)
+		}
+		active, err := st.GetActiveLabelsForDID(ctx, did)
+		if err != nil || len(active) != 2 {
+			t.Fatalf("sibling labels during manual reverify: %+v, %v", active, err)
+		}
+		got, err := st.GetAttestation(ctx, did, siblingDomain)
+		if err != nil || got == nil || !got.Verified || !got.LastVerified.Equal(sibling.LastVerified) || !got.NextCheckAt.IsZero() {
+			t.Fatalf("sibling should still be verified and due during reverify: %+v, %v", got, err)
+		}
+	}
+	handler := &reverifier{store: st, manager: mgr, adminToken: "secret"}
+	req := httptest.NewRequest("POST", "/admin/reverify?did="+did, nil)
+	req.Header.Set("Authorization", "Bearer secret")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("reverify: %d %s", w.Code, w.Body.String())
+	}
+	removed, err := st.GetAttestation(ctx, did, "removed.test")
+	if err != nil || removed != nil {
+		t.Fatalf("attestation should have been revoked during reverify: %+v, %v", removed, err)
+	}
+	got, err := st.GetAttestation(ctx, did, siblingDomain)
+	if err != nil || got == nil || !got.Verified || !got.NextCheckAt.IsZero() {
+		t.Fatalf("sibling after reverify: %+v, %v", got, err)
 	}
 }

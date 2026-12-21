@@ -18,7 +18,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/hmac"
+	"errors"
 	"fmt"
+	"net"
 	"strings"
 	"time"
 )
@@ -57,12 +59,74 @@ type Forwarder struct {
 	srs         *SRSRewriter
 	relayDomain string
 	deliver     deliverFunc
+	lookupMX    func(context.Context, string) ([]*net.MX, error)
+	holdGate    ForwardProviderHoldGate
+}
+
+// ForwardProviderHoldGate can check a hold for alias fan-out without spending
+// a probe allowance.
+type ForwardProviderHoldGate interface {
+	ProviderHoldGate
+	CheckProviderDeliveryHoldWithoutProbe(ctx context.Context, provider string) (bool, error)
 }
 
 // NewForwarder constructs a Forwarder bound to a SRS rewriter (for envelope
-// sender rewriting) and the relay's own domain (used for EHLO).
-func NewForwarder(srs *SRSRewriter, relayDomain string) *Forwarder {
-	return &Forwarder{srs: srs, relayDomain: relayDomain, deliver: deliverMessage}
+// sender rewriting), the relay's own domain (used for EHLO), and the shared
+// provider hold gate checked before opening an SMTP connection.
+func NewForwarder(srs *SRSRewriter, relayDomain string, holdGate ForwardProviderHoldGate) *Forwarder {
+	return newForwarder(srs, relayDomain, holdGate, lookupDeliveryMX, dialPublicMX)
+}
+
+func newForwarder(
+	srs *SRSRewriter,
+	relayDomain string,
+	holdGate ForwardProviderHoldGate,
+	lookupMX func(context.Context, string) ([]*net.MX, error),
+	dialMX func(context.Context, string) (net.Conn, error),
+) *Forwarder {
+	return &Forwarder{
+		srs: srs, relayDomain: relayDomain, lookupMX: lookupMX, holdGate: holdGate,
+		deliver: func(ctx context.Context, entry *QueueEntry, domain string) DeliveryResult {
+			return deliverMessageWithProviderHolds(ctx, entry, domain, lookupMX, dialMX, holdGate)
+		},
+	}
+}
+
+// checkAliasHolds finds a held target before any copies are sent. Each send
+// still checks the hold again before opening an SMTP connection.
+func (f *Forwarder) checkAliasHolds(ctx context.Context, targets []string) (string, error) {
+	if f.holdGate == nil {
+		return "", nil
+	}
+	checked := make(map[string]bool)
+	for _, target := range targets {
+		_, domain, ok := splitAddress(target)
+		if !ok {
+			continue
+		}
+		records, err := f.lookupMX(ctx, domain)
+		if err != nil {
+			continue // Leave lookup failures to the normal forwarding path.
+		}
+		if len(records) == 0 {
+			records = []*net.MX{{Host: domain}}
+		}
+		for _, mx := range records {
+			provider := providerForMXHost(mx.Host)
+			if provider == "" || checked[provider] {
+				continue
+			}
+			held, err := f.holdGate.CheckProviderDeliveryHoldWithoutProbe(ctx, provider)
+			if err != nil {
+				return target, errors.New("provider delivery hold state unavailable")
+			}
+			if held {
+				return target, errors.New("provider delivery hold active")
+			}
+			checked[provider] = true
+		}
+	}
+	return "", nil
 }
 
 // Forward delivers `data` to `to`. It uses SRS for a nonempty `origFrom`

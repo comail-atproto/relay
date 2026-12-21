@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-// Package gdpr provides account deletion, data export, cancellation tokens,
-// and DID-scoped anonymization. Stable hashes preserve reputation history for
-// checks after re-enrollment. Anonymization uses GDPR_ANON_SALT; cancellation
-// tokens use GDPR_CANCEL_HMAC_KEY.
+// Package gdpr provides DID-scoped anonymization, retention windows, and
+// account-deletion URLs. Stable hashes preserve reputation history for checks
+// after re-enrollment. Anonymization uses GDPR_ANON_SALT.
 
 package gdpr
 
@@ -29,7 +28,3 @@ const (
 	// Message purging is handled separately.
 	MessageMetadataRetention = 90 * 24 * time.Hour
 )
-
-// SuppressionListRetention returns zero to mean indefinite retention.
-// Do not turn this sentinel into a cutoff or delete anonymized suppressions.
-func SuppressionListRetention() time.Duration { return 0 }

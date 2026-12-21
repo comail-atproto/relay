@@ -316,3 +316,20 @@ func (s *Store) DeleteMemberOwnership(ctx context.Context, did string) error {
 	}
 	return tx.Commit()
 }
+
+func memberDomainNames(ctx context.Context, q sqlReader, did string) ([]string, error) {
+	rows, err := q.QueryContext(ctx, `SELECT domain FROM member_domains WHERE did = ?`, did)
+	if err != nil {
+		return nil, fmt.Errorf("select member domains: %w", err)
+	}
+	defer rows.Close()
+	var domains []string
+	for rows.Next() {
+		var domain string
+		if err := rows.Scan(&domain); err != nil {
+			return nil, fmt.Errorf("scan member domain: %w", err)
+		}
+		domains = append(domains, domain)
+	}
+	return domains, rows.Err()
+}

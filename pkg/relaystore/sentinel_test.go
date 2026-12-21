@@ -116,6 +116,59 @@ func TestRecordSentinelComplaint(t *testing.T) {
 	}
 }
 
+func TestRecordSentinelSubmissionCarriesBypassesWithSends(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	did := "did:plc:sentinel-test-bypassb1"
+	insertTestMemberWithDomain(t, s, did, "bypass.example")
+
+	now := time.Now().UTC().Truncate(time.Second)
+	// Reject any write that would let a snapshot see a bypass without its send.
+	if _, err := s.db.ExecContext(ctx, `
+		CREATE TEMP TRIGGER check_bypass_counts AFTER UPDATE ON sentinel_profiles
+		WHEN NEW.window_suppression_bypasses - OLD.window_suppression_bypasses >
+		     MAX(0, NEW.window_sends - OLD.window_sends)
+		BEGIN
+			SELECT RAISE(ABORT, 'bypass without matching send');
+		END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordSentinelSubmissionWithBypasses(ctx, did, 2, 1, "", now); err != nil {
+		t.Fatalf("record submission with bypass: %v", err)
+	}
+	p, err := s.GetSentinelProfile(ctx, did)
+	if err != nil {
+		t.Fatalf("GetSentinelProfile: %v", err)
+	}
+	if p.WindowSuppressionBypasses != 1 || p.WindowSends != 2 {
+		t.Fatalf("window has %d bypasses and %d sends, want 1 and 2", p.WindowSuppressionBypasses, p.WindowSends)
+	}
+
+	// A bypass recorded after the engine's snapshot carries into the next
+	// window; rotation subtracts only the observed count.
+	if err := s.RecordSentinelSubmissionWithBypasses(ctx, did, 1, 1, "", now); err != nil {
+		t.Fatalf("record late submission with bypass: %v", err)
+	}
+	newStart := now.Add(time.Hour)
+	if err := s.RotateSentinelWindow(ctx, RotatedSentinelWindow{
+		MemberDID:                   did,
+		NewWindowStart:              newStart,
+		CompletedWindows:            1,
+		UpdatedAt:                   newStart,
+		ObservedSends:               p.WindowSends,
+		ObservedSuppressionBypasses: p.WindowSuppressionBypasses,
+	}); err != nil {
+		t.Fatalf("RotateSentinelWindow: %v", err)
+	}
+	p, err = s.GetSentinelProfile(ctx, did)
+	if err != nil {
+		t.Fatalf("GetSentinelProfile after rotate: %v", err)
+	}
+	if p.WindowSuppressionBypasses != 1 || p.WindowSends != 1 {
+		t.Errorf("rotated window has %d bypasses and %d sends, want 1 and 1", p.WindowSuppressionBypasses, p.WindowSends)
+	}
+}
+
 func TestRotateSentinelWindowResetsCountersAndFingerprints(t *testing.T) {
 	s := testStore(t)
 	ctx := context.Background()

@@ -20,11 +20,11 @@ func SenderRecords(spec SenderRecordSpec) []Record {
 			TTL:        ttl,
 		})
 	}
-	if rua := dmarcRUATag(spec.DMARCReportingMailbox); rua != "" {
+	if value := DMARCValue(spec.DMARCReportingMailbox); value != "" {
 		out = append(out, Record{
 			Name:       "_dmarc",
 			RecordType: "TXT",
-			Value:      "v=DMARC1; p=reject; adkim=r; aspf=r; " + rua,
+			Value:      value,
 			TTL:        ttl,
 		})
 	}
@@ -56,15 +56,9 @@ func SenderRecords(spec SenderRecordSpec) []Record {
 	return out
 }
 
-// dmarcRUATag renders the rua= tag for the _dmarc TXT record. mailboxes
-// is a comma-separated list of bare addresses (e.g.
-// "alice@example.com,postmaster@atmos.email"); each becomes its own
-// mailto: URI per RFC 7489, which permits multiple comma-separated rua
-// targets. Returns "" when no non-empty mailbox is present so the caller
-// omits the row entirely (an empty rua= breaks receiver parsers). A
-// single mailbox renders identically to the pre-multi-recipient form, so
-// existing single-recipient bundles are byte-for-byte unchanged.
-func dmarcRUATag(mailboxes string) string {
+// DMARCValue recommends a policy for a new record. It accepts a comma-separated
+// list of reporting addresses and returns an empty string when none are provided.
+func DMARCValue(mailboxes string) string {
 	uris := make([]string, 0, 2)
 	for _, m := range strings.Split(mailboxes, ",") {
 		if m = strings.TrimSpace(m); m != "" {
@@ -74,7 +68,7 @@ func dmarcRUATag(mailboxes string) string {
 	if len(uris) == 0 {
 		return ""
 	}
-	return "rua=" + strings.Join(uris, ",")
+	return "v=DMARC1; p=reject; adkim=r; aspf=r; rua=" + strings.Join(uris, ",")
 }
 
 // SenderRecordSpec contains the public values needed to configure sender DNS.

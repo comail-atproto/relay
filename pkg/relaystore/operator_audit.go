@@ -4,6 +4,7 @@ package relaystore
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"strings"
 	"time"
@@ -32,10 +33,18 @@ func (s *Store) RecordOperatorAction(ctx context.Context, actor, actorSource, ac
 	if actor == "" {
 		actor = "unknown"
 	}
-	if _, err := s.db.ExecContext(ctx,
+	return recordOperatorAction(ctx, s.db, actor, actorSource, action, target, detail, formatTime(time.Now().UTC()))
+}
+
+type operatorAuditWriter interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+func recordOperatorAction(ctx context.Context, writer operatorAuditWriter, actor, actorSource, action, target, detail, timestamp string) error {
+	if _, err := writer.ExecContext(ctx,
 		`INSERT INTO operator_action_audit (actor, actor_source, action, target, detail, created_at)
 		 VALUES (?, ?, ?, ?, ?, ?)`,
-		actor, actorSource, action, target, detail, formatTime(time.Now().UTC()),
+		actor, actorSource, action, target, detail, timestamp,
 	); err != nil {
 		return fmt.Errorf("insert operator action audit: %w", err)
 	}

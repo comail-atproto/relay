@@ -83,7 +83,7 @@ func TestConsumerReceivesAttestations(t *testing.T) {
 		return nil
 	}
 
-	c := NewConsumer(wsURL, handler)
+	c := NewConsumer(wsURL, websocket.Dialer{HandshakeTimeout: 10 * time.Second}, handler)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -152,7 +152,7 @@ func TestConsumerHandlesDelete(t *testing.T) {
 	var mu sync.Mutex
 	var received []ReceivedAttestation
 
-	c := NewConsumer(wsURL, func(att ReceivedAttestation) error {
+	c := NewConsumer(wsURL, websocket.Dialer{HandshakeTimeout: 10 * time.Second}, func(att ReceivedAttestation) error {
 		mu.Lock()
 		defer mu.Unlock()
 		received = append(received, att)
@@ -235,7 +235,7 @@ func TestConsumerRejectsWrongType(t *testing.T) {
 	var mu sync.Mutex
 	var received []ReceivedAttestation
 
-	c := NewConsumer(wsURL, func(att ReceivedAttestation) error {
+	c := NewConsumer(wsURL, websocket.Dialer{HandshakeTimeout: 10 * time.Second}, func(att ReceivedAttestation) error {
 		mu.Lock()
 		defer mu.Unlock()
 		received = append(received, att)
@@ -315,7 +315,7 @@ func TestConsumerDoesNotAdvanceCursorPastFailedEvent(t *testing.T) {
 		return nil
 	}
 
-	c := NewConsumer(wsURL, handler)
+	c := NewConsumer(wsURL, websocket.Dialer{HandshakeTimeout: 10 * time.Second}, handler)
 	// Shorten retry backoff so the test does not wait 3*500ms.
 	c.SetCursor(0)
 
@@ -385,7 +385,7 @@ func TestConsumerPassesRKey(t *testing.T) {
 	var mu sync.Mutex
 	var received []ReceivedAttestation
 
-	c := NewConsumer(wsURL, func(att ReceivedAttestation) error {
+	c := NewConsumer(wsURL, websocket.Dialer{HandshakeTimeout: 10 * time.Second}, func(att ReceivedAttestation) error {
 		mu.Lock()
 		defer mu.Unlock()
 		received = append(received, att)

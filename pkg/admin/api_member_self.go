@@ -37,14 +37,18 @@ type SafetyPolicyProvider interface {
 
 // MemberSafetyStatus reports effective sending policy with stable reason codes.
 type MemberSafetyStatus struct {
-	State                 string  `json:"state"`
-	SendingAllowed        bool    `json:"sending_allowed"`
-	Temporary             bool    `json:"temporary"`
-	ReasonCode            string  `json:"reason_code,omitempty"`
-	Reason                string  `json:"reason,omitempty"`
-	Source                string  `json:"source"`
-	HourlyLimitMultiplier float64 `json:"hourly_limit_multiplier"`
-	SkipWarming           bool    `json:"skip_warming"`
+	StartedAt             string                   `json:"started_at,omitempty"`
+	ExpiresAt             string                   `json:"expires_at,omitempty"`
+	RecoveryMode          string                   `json:"recovery_mode,omitempty"`
+	Support               relaystore.MemberSupport `json:"support,omitzero"`
+	State                 string                   `json:"state"`
+	SendingAllowed        bool                     `json:"sending_allowed"`
+	Temporary             bool                     `json:"temporary"`
+	ReasonCode            string                   `json:"reason_code,omitempty"`
+	Reason                string                   `json:"reason,omitempty"`
+	Source                string                   `json:"source"`
+	HourlyLimitMultiplier float64                  `json:"hourly_limit_multiplier"`
+	SkipWarming           bool                     `json:"skip_warming"`
 }
 
 // SetSafetyPolicyProvider wires the same enforcer used by SMTP submission.
@@ -183,6 +187,14 @@ func (a *API) memberSafetyStatus(ctx context.Context, member *relaystore.Member)
 		fetch = a.safetyPolicyProvider.GetPolicyAuthoritative
 	}
 	status, policyContext := a.evaluateMemberSafety(ctx, member.DID, fetch)
+	// Keep the API-key endpoint's pinned legacy JSON contract. Rich lifecycle
+	// and support fields belong to the authenticated account/domain console APIs.
+	if status != nil {
+		status.StartedAt = ""
+		status.ExpiresAt = ""
+		status.RecoveryMode = ""
+		status.Support = relaystore.MemberSupport{}
+	}
 	if policyContext != nil {
 		member.Status = policyContext.Status
 		member.SuspendReason = policyContext.SuspendReason

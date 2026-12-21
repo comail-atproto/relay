@@ -265,6 +265,17 @@ func deleteMemberMailOwnership(ctx context.Context, tx *sql.Tx, did string, doma
 	if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE member_did = ?`, did); err != nil {
 		return fmt.Errorf("delete messages: %w", err)
 	}
+	// Erasure must not destroy the only record of a charge Accounts may
+	// still debit. Outbound sends are already blocked during deletion
+	// cooldown, so wait for the settlement worker like feedback
+	// anonymization below.
+	var pendingSettlement bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM credit_usage WHERE payer_did = ? AND settled_seq = 0)`, did).Scan(&pendingSettlement); err != nil {
+		return fmt.Errorf("check credit settlement: %w", err)
+	}
+	if pendingSettlement {
+		return fmt.Errorf("delete member: credit usage still needs settlement")
+	}
 	// Keep ownership available for retry if anonymization failed or feedback arrived later.
 	var pendingFeedback bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM feedback_events WHERE member_did = ?)`, did).Scan(&pendingFeedback); err != nil {
@@ -303,6 +314,14 @@ func deleteMemberMailOwnership(ctx context.Context, tx *sql.Tx, did string, doma
 			return fmt.Errorf("delete from %s: %w", t.table, err)
 		}
 	}
+	// Every charge is settled (checked above): remove the financial rows
+	// and the cached budget account with the rest of the member's mail data.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM credit_usage WHERE payer_did = ?`, did); err != nil {
+		return fmt.Errorf("delete credit_usage: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM credit_budget_accounts WHERE did = ?`, did); err != nil {
+		return fmt.Errorf("delete credit_budget_accounts: %w", err)
+	}
 	return deleteInboxDeliverySender(ctx, tx, did)
 }
 
@@ -321,23 +340,6 @@ func deleteUnattributedInbound(ctx context.Context, tx *sql.Tx, did string, doma
 		return fmt.Errorf("delete inbound residue: %w", err)
 	}
 	return nil
-}
-
-func memberDomainNames(ctx context.Context, q sqlReader, did string) ([]string, error) {
-	rows, err := q.QueryContext(ctx, `SELECT domain FROM member_domains WHERE did = ?`, did)
-	if err != nil {
-		return nil, fmt.Errorf("select member domains: %w", err)
-	}
-	defer rows.Close()
-	var domains []string
-	for rows.Next() {
-		var domain string
-		if err := rows.Scan(&domain); err != nil {
-			return nil, fmt.Errorf("scan member domain: %w", err)
-		}
-		domains = append(domains, domain)
-	}
-	return domains, rows.Err()
 }
 
 // memberVERPHash must match relay.shortHash: the first eight SHA-256

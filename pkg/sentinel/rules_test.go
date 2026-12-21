@@ -372,3 +372,53 @@ func TestThresholdMultiplierLoosensRatioRules(t *testing.T) {
 		}
 	})
 }
+
+func TestRuleTransactionalBypass(t *testing.T) {
+	tests := []struct {
+		name     string
+		sends    int64
+		bypasses int64
+		wantTier string
+	}{
+		{"below bypass floor", 4, 4, ""},
+		{"low share", 100, 10, ""},
+		{"yellow share and floor", 100, 25, TierYellow},
+		{"orange share and floor", 100, 50, TierOrange},
+		{"red share and floor", 100, 75, TierRed},
+		{"high volume but low share", 1000, 20, ""},
+		{"red share below the red floor", 40, 30, TierOrange},
+		{"no sends", 0, 10, ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rc := baseCtx()
+			rc.Profile.WindowSends = tc.sends
+			rc.Profile.WindowSuppressionBypasses = tc.bypasses
+			got := ruleTransactionalBypass(rc)
+			if tc.wantTier == "" {
+				if got != nil {
+					t.Errorf("expected nil, got %+v", got)
+				}
+				return
+			}
+			if got == nil {
+				t.Fatalf("expected tier %s, got nil", tc.wantTier)
+			}
+			if got.Tier != tc.wantTier {
+				t.Errorf("tier = %s, want %s", got.Tier, tc.wantTier)
+			}
+		})
+	}
+}
+
+// The bypass alarm must not wait for EMA maturity: a fresh sender can abuse
+// transactional tags immediately.
+func TestRuleTransactionalBypassIgnoresMaturity(t *testing.T) {
+	rc := baseCtx()
+	rc.Profile.CompletedWindows = 0
+	rc.Profile.WindowSends = 100
+	rc.Profile.WindowSuppressionBypasses = 75
+	if got := ruleTransactionalBypass(rc); got == nil || got.Tier != TierRed {
+		t.Fatalf("fresh sender with 75%% bypasses: got %+v, want red", got)
+	}
+}

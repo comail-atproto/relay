@@ -48,10 +48,7 @@ import (
 // default ninety-second stop timeout.
 const inflightShutdownTimeout = 12 * time.Second
 
-// signatureTolerance bounds how stale a payload's timestamp may be
-// before Verify rejects it. Five minutes is enough that clock skew on
-// the relay's clock doesn't kill legitimate deliveries, but short
-// enough that a captured request can't be replayed indefinitely.
+// signatureTolerance bounds replay acceptance while tolerating relay clock skew.
 const signatureTolerance = 5 * time.Minute
 
 // payload decodes the public webhook format without coupling the bridge
@@ -168,12 +165,8 @@ func route(eventType string, p payload) (alert, bool) {
 		return alert{}, false
 
 	case "message.bounced":
-		smtp := smtpCode(p.Data)
-		if smtp < 500 {
-			// 4xx that exhausted the retry budget. Worth knowing about
-			// but not page-worthy — the relay logs already carry the
-			// per-attempt diagnostic, and a recipient MX that's been
-			// down for hours is operator-visible elsewhere.
+		// Exhausted 4xx deferrals stay log-only; relay metrics already track down MX hosts.
+		if smtpCode(p.Data) < 500 {
 			return alert{}, false
 		}
 		return alert{
@@ -197,47 +190,38 @@ func route(eventType string, p payload) (alert, bool) {
 	return alert{}, false
 }
 
+func appendDataFields(b *strings.Builder, data map[string]any, pairs ...[2]string) {
+	for _, pair := range pairs {
+		if v, ok := data[pair[1]].(string); ok && v != "" {
+			fmt.Fprintf(b, "%s: %s\n", pair[0], v)
+		}
+	}
+}
+
 func bounceBody(p payload) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "domain: %s\n", p.MemberDomain)
-	if v, ok := p.Data["recipient"].(string); ok && v != "" {
-		fmt.Fprintf(&b, "recipient: %s\n", v)
-	}
-	if v, ok := p.Data["bounceType"].(string); ok && v != "" {
-		fmt.Fprintf(&b, "type: %s\n", v)
-	}
+	appendDataFields(&b, p.Data, [2]string{"recipient", "recipient"}, [2]string{"type", "bounceType"})
 	if v := smtpCode(p.Data); v > 0 {
 		fmt.Fprintf(&b, "smtp: %d\n", v)
 	}
-	if v, ok := p.Data["diagnostic"].(string); ok && v != "" {
-		fmt.Fprintf(&b, "diagnostic: %s\n", v)
-	}
+	appendDataFields(&b, p.Data, [2]string{"diagnostic", "diagnostic"})
 	return strings.TrimSpace(b.String())
 }
 
 func complaintBody(p payload) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "domain: %s\n", p.MemberDomain)
-	if v, ok := p.Data["recipientDomain"].(string); ok && v != "" {
-		fmt.Fprintf(&b, "recipient domain: %s\n", v)
-	}
-	if v, ok := p.Data["feedbackType"].(string); ok && v != "" {
-		fmt.Fprintf(&b, "feedback: %s\n", v)
-	}
-	if v, ok := p.Data["provider"].(string); ok && v != "" {
-		fmt.Fprintf(&b, "provider: %s\n", v)
-	}
-	if v, ok := p.Data["arrival"].(string); ok && v != "" {
-		fmt.Fprintf(&b, "arrival: %s\n", v)
-	}
+	appendDataFields(&b, p.Data,
+		[2]string{"recipient domain", "recipientDomain"},
+		[2]string{"feedback", "feedbackType"},
+		[2]string{"provider", "provider"},
+		[2]string{"arrival", "arrival"},
+	)
 	return strings.TrimSpace(b.String())
 }
 
-// smtpCode pulls data.smtpCode out of the JSON payload regardless of
-// whether json.Unmarshal landed it as float64 (the default) or — for a
-// future caller that uses json.Number — as int / json.Number. Returns
-// 0 when missing or unparseable so callers can route on "no code"
-// without a nil check.
+// smtpCode extracts data.smtpCode across float64, int, and json.Number values.
 func smtpCode(data map[string]any) int {
 	v, ok := data["smtpCode"]
 	if !ok {

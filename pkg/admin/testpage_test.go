@@ -10,14 +10,9 @@ import (
 	"testing"
 )
 
-// TestFireTestPage_NotConfigured: with no alert ntfy wired, FireTestPage
-// returns an error (so the handler can surface "not configured") and
-// TestPageEnabled reports false.
+// TestFireTestPage_NotConfigured checks that FireTestPage fails when alert ntfy is unwired.
 func TestFireTestPage_NotConfigured(t *testing.T) {
 	a := &API{}
-	if a.TestPageEnabled() {
-		t.Fatal("TestPageEnabled = true with nothing wired, want false")
-	}
 	if _, err := a.FireTestPage(context.Background()); err == nil {
 		t.Fatal("FireTestPage with no config returned nil error, want error")
 	}
@@ -45,9 +40,6 @@ func TestFireTestPage_PostsHighPriority(t *testing.T) {
 
 	a := &API{}
 	a.SetAlertNtfy(srv.URL, "secret-token")
-	if !a.TestPageEnabled() {
-		t.Fatal("TestPageEnabled = false after SetAlertNtfy, want true")
-	}
 
 	result, err := a.FireTestPage(context.Background())
 	if err != nil {

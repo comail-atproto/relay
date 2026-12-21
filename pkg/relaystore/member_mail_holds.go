@@ -113,9 +113,10 @@ func (s *Store) changeMemberMailHold(ctx context.Context, did, source, reason st
 			return previous, "", nil
 		}
 	} else {
-		_, err = tx.ExecContext(ctx, `INSERT INTO member_mail_holds (member_did, source, reason, held_at) VALUES (?, ?, ?, ?)
-			ON CONFLICT (member_did, source) DO UPDATE SET reason = excluded.reason, held_at = excluded.held_at`,
-			did, source, reason, formatTime(time.Now().UTC()))
+		now := formatTime(time.Now().UTC())
+		_, err = tx.ExecContext(ctx, `INSERT INTO member_mail_holds (member_did, source, reason, held_at, started_at) VALUES (?, ?, ?, ?, ?)
+			ON CONFLICT (member_did, source) DO UPDATE SET reason = excluded.reason, held_at = excluded.held_at,
+			started_at = COALESCE(NULLIF(started_at, ''), held_at)`, did, source, reason, now, now)
 	}
 	if err != nil {
 		return "", "", err

@@ -125,10 +125,6 @@ func DomainInboundDNSMatches(mode, classification string) bool {
 	}
 }
 
-func ReceivesAtComail(mode string) bool {
-	return mode == relaystore.InboundModeForwardAll
-}
-
 func (h *DomainInboundController) domainInboundResponse(ctx context.Context, md *relaystore.MemberDomain, state relaystore.DomainInboundState) DomainInboundModeResponse {
 	classification, mxRecords := h.observeInboundMX(ctx, md)
 	resp := DomainInboundModeResponse{
@@ -168,8 +164,7 @@ func (h *DomainInboundController) ServeOwnerDomain(w http.ResponseWriter, r *htt
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
 		return
 	}
-	store := h.Store
-	state, err := store.GetDomainInboundStateForOwner(r.Context(), domain, did)
+	state, err := h.Store.GetDomainInboundStateForOwner(r.Context(), domain, did)
 	if errors.Is(err, relaystore.ErrDomainInboundStateNotFound) || errors.Is(err, relaystore.ErrDomainInboundNotOwned) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
 		return

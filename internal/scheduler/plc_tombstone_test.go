@@ -93,7 +93,7 @@ func TestTombstoneChecker_NegatesOn410(t *testing.T) {
 	srv := httptest.NewServer(fixture)
 	defer srv.Close()
 
-	checker := NewTombstoneChecker(mgr, s, srv.URL, time.Hour, 1*time.Millisecond)
+	checker := NewTombstoneChecker(mgr, s, srv.URL, srv.Client(), time.Hour, 1*time.Millisecond)
 	if err := checker.RunOnce(ctx); err != nil {
 		t.Fatalf("RunOnce: %v", err)
 	}
@@ -134,7 +134,7 @@ func TestTombstoneChecker_KeepsOn200(t *testing.T) {
 	srv := httptest.NewServer(fixture)
 	defer srv.Close()
 
-	checker := NewTombstoneChecker(mgr, s, srv.URL, time.Hour, 1*time.Millisecond)
+	checker := NewTombstoneChecker(mgr, s, srv.URL, srv.Client(), time.Hour, 1*time.Millisecond)
 	if err := checker.RunOnce(ctx); err != nil {
 		t.Fatalf("RunOnce: %v", err)
 	}
@@ -172,7 +172,7 @@ func TestTombstoneChecker_SkipsDIDWeb(t *testing.T) {
 	srv := httptest.NewServer(fixture)
 	defer srv.Close()
 
-	checker := NewTombstoneChecker(mgr, s, srv.URL, time.Hour, 1*time.Millisecond)
+	checker := NewTombstoneChecker(mgr, s, srv.URL, srv.Client(), time.Hour, 1*time.Millisecond)
 	if err := checker.RunOnce(ctx); err != nil {
 		t.Fatalf("RunOnce: %v", err)
 	}
@@ -207,7 +207,7 @@ func TestTombstoneChecker_5xxIsErrorNotTombstone(t *testing.T) {
 	srv := httptest.NewServer(fixture)
 	defer srv.Close()
 
-	checker := NewTombstoneChecker(mgr, s, srv.URL, time.Hour, 1*time.Millisecond)
+	checker := NewTombstoneChecker(mgr, s, srv.URL, srv.Client(), time.Hour, 1*time.Millisecond)
 	// Shrink the retry budget so the test runs fast — we don't need
 	// to verify the exponential ladder, just that the final outcome is
 	// an error and labels stay live.
@@ -248,7 +248,7 @@ func TestTombstoneChecker_4xxIsErrorNotTombstone(t *testing.T) {
 	srv := httptest.NewServer(fixture)
 	defer srv.Close()
 
-	checker := NewTombstoneChecker(mgr, s, srv.URL, time.Hour, 1*time.Millisecond)
+	checker := NewTombstoneChecker(mgr, s, srv.URL, srv.Client(), time.Hour, 1*time.Millisecond)
 	if err := checker.RunOnce(ctx); err != nil {
 		t.Fatalf("RunOnce: %v", err)
 	}

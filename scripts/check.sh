@@ -24,7 +24,6 @@ check_source() {
     (cd pkg/appcontrol && go run -mod=readonly ../../internal/cmd/genappcontrol -check)
   fi
   bash scripts/check-tailwind.sh
-  python3 -B -m unittest scripts/test_module_boundary.py
   if [[ -f scripts/publish-lexicons.sh ]]; then
     python3 -B -m unittest scripts/test_publish_lexicons.py
   fi

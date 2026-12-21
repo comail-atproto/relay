@@ -65,6 +65,38 @@ func TestPIIReencryptBatchRoundTrip(t *testing.T) {
 	}
 }
 
+func TestPIIReencryptDKIMRotationKeysForStrictMode(t *testing.T) {
+	for _, state := range []string{DKIMRotationStateStaged, DKIMRotationStateActive} {
+		t.Run(state, func(t *testing.T) {
+			s := preparedTestStore(t, testKey(t))
+			const did, domain = "did:plc:owner", "rotate.example"
+			ctx := t.Context()
+			insertTestMemberWithDomain(t, s, did, domain)
+			stageRotationForTest(t, s, did, domain, "sel2")
+			if state == DKIMRotationStateActive {
+				if err := s.ActivateDKIMRotation(ctx, did, domain, rotationKeys("sel2")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := ReencryptPIIBatch(ctx, s.db, s.piiKey, "bound", 1, true); err != nil {
+				t.Fatal(err)
+			}
+			if err := VerifyBoundPII(ctx, s.db, s.piiKey); err != nil {
+				t.Fatal(err)
+			}
+			s.piiMode = PIIModeStrict
+			if state == DKIMRotationStateStaged {
+				if err := s.ActivateDKIMRotation(ctx, did, domain, rotationKeys("sel2")); err != nil {
+					t.Fatalf("activate after conversion: %v", err)
+				}
+			}
+			if err := s.RollbackDKIMRotation(ctx, did, domain); err != nil {
+				t.Fatalf("roll back after conversion: %v", err)
+			}
+		})
+	}
+}
+
 func TestPIIReencryptRejectsCorruptAndMovedDataWithoutPartialWrites(t *testing.T) {
 	s := preparedTestStore(t, testKey(t))
 	ctx := context.Background()

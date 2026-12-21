@@ -37,7 +37,7 @@ func TestDirectDeliveryOverlapsDomainsInOrder(t *testing.T) {
 	overlap := make(chan struct{})
 	var overlapOnce sync.Once
 	delivered := map[string]bool{}
-	outcomes, err := rig.h.acceptWithDelivery(t.Context(), member, "alice@"+rig.domain, recipients, []byte(minimalRFC5322(rig.domain)), false, func(_ context.Context, entry *relay.QueueEntry) error {
+	outcomes, err := rig.h.acceptWithDelivery(t.Context(), member, "alice@"+rig.domain, recipients, []byte(minimalRFC5322(rig.domain)), false, func(_ context.Context, entry *relay.QueueEntry) (bool, error) {
 		domain := recipientDomain(entry.To.Email)
 		mu.Lock()
 		active++
@@ -46,7 +46,7 @@ func TestDirectDeliveryOverlapsDomainsInOrder(t *testing.T) {
 		if activeByDomain[domain] > 1 {
 			mu.Unlock()
 			t.Errorf("two deliveries to %s ran at once", domain)
-			return nil
+			return true, nil
 		}
 		if active > 1 {
 			overlapOnce.Do(func() { close(overlap) })
@@ -63,9 +63,9 @@ func TestDirectDeliveryOverlapsDomainsInOrder(t *testing.T) {
 		activeByDomain[domain]--
 		delivered[entry.To.Email] = true
 		if entry.To.Email == "rcpt3@domain3.example" {
-			return errors.New("delivery could not start")
+			return false, errors.New("delivery could not start")
 		}
-		return nil
+		return true, nil
 	}, nil)
 	if err != nil || len(outcomes) != len(recipients) {
 		t.Fatalf("outcomes=%d err=%v", len(outcomes), err)
@@ -98,11 +98,11 @@ func TestDirectDeliveryPanicFailsOnlyThatRecipient(t *testing.T) {
 		t.Fatal(err)
 	}
 	member := buildSendAuthMember(mwd, &mwd.Domains[0])
-	outcomes, err := rig.h.acceptWithDelivery(t.Context(), member, "alice@"+rig.domain, []string{"boom@one.example", "ok@two.example"}, []byte(minimalRFC5322(rig.domain)), false, func(_ context.Context, entry *relay.QueueEntry) error {
+	outcomes, err := rig.h.acceptWithDelivery(t.Context(), member, "alice@"+rig.domain, []string{"boom@one.example", "ok@two.example"}, []byte(minimalRFC5322(rig.domain)), false, func(_ context.Context, entry *relay.QueueEntry) (bool, error) {
 		if entry.To.Email == "boom@one.example" {
 			panic("synthetic delivery panic")
 		}
-		return nil
+		return true, nil
 	}, nil)
 	if err != nil || len(outcomes) != 2 || outcomes[0].Err == nil || outcomes[1].Err != nil {
 		t.Fatalf("outcomes=%+v err=%v", outcomes, err)

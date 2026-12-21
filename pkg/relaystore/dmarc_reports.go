@@ -214,9 +214,8 @@ func (s *Store) migrateDMARCReports() error {
 			ON dmarc_reports(domain, date_begin DESC);
 		CREATE INDEX IF NOT EXISTS idx_dmarc_reports_ingested_at
 			ON dmarc_reports(ingested_at DESC);
-		-- Backs the UNFILTERED report list sort (date_begin DESC, id DESC);
-		-- the domain_date index above only helps domain-filtered queries
-		-- (chainlink #1290).
+		-- Sorts the report list by date_begin DESC, id DESC. The domain_date
+		-- index above supports requests filtered by domain.
 		CREATE INDEX IF NOT EXISTS idx_dmarc_reports_date_begin
 			ON dmarc_reports(date_begin DESC, id DESC);
 

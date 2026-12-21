@@ -16,7 +16,9 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -26,7 +28,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/comail-atproto/comail-relay/pkg/featureflags"
 	"github.com/comail-atproto/comail-relay/pkg/loghash"
 	"github.com/comail-atproto/comail-relay/pkg/relaystore"
 	"github.com/comail-atproto/comail-relay/pkg/ssrfguard"
@@ -226,12 +227,12 @@ func (w *InboundWebhookWorker) queueApplicationBounces(ctx context.Context) {
 		return
 	}
 	for _, report := range reports {
-		allowed, err := w.applicationBounceAllowed(ctx, report)
+		reason, err := w.applicationBounceRejection(ctx, report)
 		if err != nil {
 			log.Printf("application_bounce.route_error: message=%d error=%v", report.MessageRowID, err)
 			continue
 		}
-		if !allowed {
+		if reason != "" {
 			if err := w.store.DiscardApplicationBounce(ctx, report.MessageRowID); err != nil {
 				log.Printf("application_bounce.discard_error: message=%d error=%v", report.MessageRowID, err)
 			}
@@ -247,48 +248,89 @@ func (w *InboundWebhookWorker) queueApplicationBounces(ctx context.Context) {
 		}
 		err = w.store.EnqueueApplicationBounce(ctx, report, payload)
 		if err != nil {
-			log.Printf("application_bounce.enqueue_error: message=%d error=%v", report.MessageRowID, err)
+			if errors.Is(err, relaystore.ErrInboundWebhookPayloadTooLarge) {
+				// This report can never be queued. Mark it handled
+				// now so it cannot stall the oldest-first queue
+				// or pin its message row forever.
+				log.Printf("application_bounce.invalid_report: message=%d error=%v", report.MessageRowID, err)
+				if err := w.store.DiscardApplicationBounce(ctx, report.MessageRowID); err != nil {
+					log.Printf("application_bounce.discard_error: message=%d error=%v", report.MessageRowID, err)
+				}
+			} else {
+				log.Printf("application_bounce.enqueue_error: message=%d error=%v", report.MessageRowID, err)
+			}
 		}
 	}
 }
 
-func (w *InboundWebhookWorker) applicationBounceAllowed(ctx context.Context, report relaystore.ApplicationBounceReport) (bool, error) {
-	if report.Suppressed || !featureflags.OnFor(ctx, featureflags.ApplicationBounces, report.MemberDID) {
-		return false, nil
+func (w *InboundWebhookWorker) applicationBouncePreferenceRejection(ctx context.Context, report relaystore.ApplicationBounceReport) (string, error) {
+	enabled, preference, err := ApplicationBounceDecision(ctx, w.store, report.MemberDID)
+	if err != nil {
+		return "", err
+	}
+	if !enabled {
+		return "flag_off", nil
+	}
+	var revision int64
+	if preference != nil {
+		revision = preference.Revision
+	}
+	if report.PreferenceRevision != revision {
+		return "preference_changed", nil
+	}
+	return "", nil
+}
+
+func (w *InboundWebhookWorker) applicationBounceRejection(ctx context.Context, report relaystore.ApplicationBounceReport) (string, error) {
+	if report.Suppressed {
+		return "suppressed", nil
+	}
+	if reason, err := w.applicationBouncePreferenceRejection(ctx, report); reason != "" || err != nil {
+		return reason, err
 	}
 	local, domain, ok := strings.Cut(report.ReturnPath, "@")
 	if !ok {
-		return false, nil
+		return "route_changed", nil
+	}
+	if report.PreferenceRevision != 0 {
+		policy, err := w.accounts.GetMemberPolicyContext(ctx, report.MemberDID, strings.ToLower(domain))
+		if errors.Is(err, sql.ErrNoRows) {
+			return "domain_changed", nil
+		}
+		if err != nil {
+			return "", err
+		}
+		if policy == nil || !policy.DomainOwned || policy.DeletionPending || policy.Status != relaystore.StatusActive {
+			return "domain_changed", nil
+		}
 	}
 	// A new exact route or email alias must not redirect feedback accepted
 	// for a different application, including between HTTP retry attempts.
 	_, aliasFound, err := w.accounts.ResolveAlias(ctx, local, domain)
-	if err != nil || aliasFound {
-		return false, err
+	if err != nil {
+		return "", err
+	}
+	if aliasFound {
+		return "route_changed", nil
 	}
 	route, found, err := w.accounts.ResolveInboundRoute(ctx, local, domain)
 	if err != nil {
-		return false, err
-	}
-	if !found || route.ID != report.RouteID || route.OwnerDID != report.MemberDID || route.WebhookEndpointID != report.EndpointID {
-		return false, nil
-	}
-	endpoint, err := w.store.GetInboundWebhookEndpoint(ctx, route.WebhookEndpointID, report.MemberDID)
-	return err == nil && endpoint.DisabledAt.IsZero(), err
-}
-
-func (w *InboundWebhookWorker) applicationBounceRejection(ctx context.Context, report relaystore.ApplicationBounceReport) (string, error) {
-	allowed, err := w.applicationBounceAllowed(ctx, report)
-	if err != nil || allowed {
 		return "", err
 	}
-	if report.Suppressed {
-		return "suppressed", nil
+	if !found || route.ID != report.RouteID || route.OwnerDID != report.MemberDID || route.WebhookEndpointID != report.EndpointID {
+		return "route_changed", nil
 	}
-	if !featureflags.OnFor(ctx, featureflags.ApplicationBounces, report.MemberDID) {
-		return "flag_off", nil
+	endpoint, err := w.store.GetInboundWebhookEndpoint(ctx, route.WebhookEndpointID, report.MemberDID)
+	if errors.Is(err, relaystore.ErrInboundWebhookEndpointNotFound) {
+		return "route_changed", nil
 	}
-	return "route_changed", nil
+	if err != nil {
+		return "", err
+	}
+	if !endpoint.DisabledAt.IsZero() {
+		return "route_changed", nil
+	}
+	return "", nil
 }
 
 func (w *InboundWebhookWorker) deadLetterApplicationBounce(ctx context.Context, row *relaystore.InboundWebhookDelivery, reason string) error {
@@ -322,13 +364,16 @@ func (w *InboundWebhookWorker) purgeOnce(ctx context.Context) {
 // outcome. Success → MarkInboundWebhookDelivered; failure →
 // RescheduleInboundWebhookDelivery or MarkInboundWebhookDeadLetter.
 func (w *InboundWebhookWorker) handleOne(ctx context.Context, row *relaystore.InboundWebhookDelivery) error {
-	if report, err := w.store.ApplicationBounceForDelivery(ctx, row.ID); err != nil {
+	report, err := w.store.ApplicationBounceForDelivery(ctx, row.ID)
+	if err != nil {
 		return err
-	} else if row.ApplicationBounce && report == nil {
+	}
+	if row.ApplicationBounce && report == nil {
 		// Retention or account erasure removed the authorization context.
 		// Application feedback must never fall through to ordinary delivery.
 		return w.deadLetterApplicationBounce(ctx, row, "purged")
-	} else if report != nil {
+	}
+	if report != nil {
 		if row.EndpointID != report.EndpointID {
 			return w.deadLetterApplicationBounce(ctx, row, "endpoint_mismatch")
 		}
@@ -357,7 +402,30 @@ func (w *InboundWebhookWorker) handleOne(ctx context.Context, row *relaystore.In
 		return err
 	}
 
-	status, body, postErr := w.post(ctx, endpoint, row)
+	reqCtx, cancel := context.WithTimeout(ctx, w.perCallTimeout)
+	defer cancel()
+	req, postErr := w.newWebhookRequest(reqCtx, endpoint, row)
+	var status int
+	var body string
+	if postErr == nil {
+		if report != nil {
+			// Check again after route lookup, and keep owner changes from
+			// committing between this check and the POST.
+			unlock, err := w.store.LockApplicationBounceReporting(reqCtx, report.MemberDID)
+			if err != nil {
+				return err
+			}
+			defer unlock()
+			reason, err := w.applicationBouncePreferenceRejection(reqCtx, *report)
+			if err != nil {
+				return err
+			}
+			if reason != "" {
+				return w.deadLetterApplicationBounce(ctx, row, reason)
+			}
+		}
+		status, body, postErr = w.post(req)
+	}
 	success := postErr == nil && status >= 200 && status < 300
 
 	if success {
@@ -406,21 +474,15 @@ func (w *InboundWebhookWorker) handleOne(ctx context.Context, row *relaystore.In
 	return fmt.Errorf("retry: %s", errMsg)
 }
 
-// post builds and sends the request. It returns an error if request creation
-// or transport fails. An HTTP status of 400 or higher returns the status and
-// bounded response body for the caller's retry decision.
-func (w *InboundWebhookWorker) post(ctx context.Context, endpoint *relaystore.InboundWebhookEndpoint, delivery *relaystore.InboundWebhookDelivery) (int, string, error) {
-	reqCtx, cancel := context.WithTimeout(ctx, w.perCallTimeout)
-	defer cancel()
-
+func (w *InboundWebhookWorker) newWebhookRequest(ctx context.Context, endpoint *relaystore.InboundWebhookEndpoint, delivery *relaystore.InboundWebhookDelivery) (*http.Request, error) {
 	body, contentType, err := buildInboundWebhookBody(endpoint, delivery)
 	if err != nil {
-		return 0, "", fmt.Errorf("build body: %w", err)
+		return nil, fmt.Errorf("build body: %w", err)
 	}
 
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint.URL, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.URL, bytes.NewReader(body))
 	if err != nil {
-		return 0, "", fmt.Errorf("build request: %w", err)
+		return nil, fmt.Errorf("build request: %w", err)
 	}
 	req.Header.Set("Content-Type", contentType)
 	req.Header.Set("User-Agent", "comail-inbound-webhook/1")
@@ -437,7 +499,12 @@ func (w *InboundWebhookWorker) post(ctx context.Context, endpoint *relaystore.In
 	for k, v := range endpoint.StaticHeaders {
 		req.Header.Set(k, v)
 	}
+	return req, nil
+}
 
+// post sends a signed request. A status of 400 or higher returns the status
+// and bounded response body for the caller's retry decision.
+func (w *InboundWebhookWorker) post(req *http.Request) (int, string, error) {
 	resp, err := w.client.Do(req)
 	if err != nil {
 		return 0, "", err

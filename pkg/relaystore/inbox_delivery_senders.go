@@ -254,10 +254,18 @@ func (s *Store) ListInboxDeliverySenders(ctx context.Context) ([]string, error) 
 // Delete hosted routing and quota records when the operator or the user's erasure
 // request removes a sender. Run after foreign-key children are gone.
 func deleteInboxDeliverySender(ctx context.Context, tx *sql.Tx, did string) error {
+	if did != "" {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM inbox_sending_pauses WHERE actor_did=?", did); err != nil {
+			return err
+		}
+	}
 	if _, err := tx.ExecContext(ctx, "DELETE FROM rate_counters WHERE member_did=?", InboxRateCounterKey(did)); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, "DELETE FROM pds_submission_accounting WHERE member_did=?", did); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM pds_local_delivery_targets WHERE member_did=?", did); err != nil {
 		return err
 	}
 	var enabled bool

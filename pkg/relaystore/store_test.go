@@ -772,20 +772,78 @@ func TestPurgeOldMessages(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Purge messages older than 30 days (only terminal: sent/bounced)
+	// An old failed message is kept: it has no failure timestamp, so a
+	// created_at cutoff could purge a delayed message that just failed.
+	if _, err := s.InsertMessage(ctx, &Message{
+		MemberDID: did,
+		FromAddr:  "a@purge.example.com",
+		ToAddr:    "d@gmail.com",
+		MessageID: "<failed@purge.example.com>",
+		Status:    MsgFailed,
+		CreatedAt: now.Add(-45 * 24 * time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Purge messages older than 30 days (only sent/bounced, as on main).
 	cutoff := now.Add(-30 * 24 * time.Hour)
 	deleted, err := s.PurgeOldMessages(ctx, cutoff)
 	if err != nil {
 		t.Fatalf("PurgeOldMessages: %v", err)
 	}
 	if deleted != 3 {
-		t.Errorf("deleted = %d, want 3 (only old terminal messages)", deleted)
+		t.Errorf("deleted = %d, want 3 (only old sent messages)", deleted)
 	}
 
-	// Verify: 2 recent + 1 queued remain
+	// Verify: 2 recent + 1 queued + 1 failed remain
 	stats, _ := s.Stats(ctx)
-	if stats.Messages != 3 {
-		t.Errorf("remaining messages = %d, want 3", stats.Messages)
+	if stats.Messages != 4 {
+		t.Errorf("remaining messages = %d, want 4", stats.Messages)
+	}
+}
+
+func TestPurgeOldMessagesKeepsNewlyFailedDelayedMessage(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	did := "did:plc:purgefailed12345678901"
+	if err := s.InsertMember(ctx, &Member{
+		DID: did, Status: StatusActive,
+		HourlyLimit: 100, DailyLimit: 1000,
+		CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	// A delayed message created 45 days ago fails just now. The purge
+	// cutoff is based on created_at, so purging failed rows would delete
+	// it before delivery handling reads it for its member webhook.
+	id, err := s.InsertMessage(ctx, &Message{
+		MemberDID: did,
+		FromAddr:  "a@purge.example.com",
+		ToAddr:    "b@gmail.com",
+		MessageID: "<delayed-failed@purge.example.com>",
+		Status:    MsgQueued,
+		CreatedAt: now.Add(-45 * 24 * time.Hour),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateMessageStatus(ctx, id, MsgFailed, 550); err != nil {
+		t.Fatal(err)
+	}
+	deleted, err := s.PurgeOldMessages(ctx, now.Add(-30*24*time.Hour))
+	if err != nil {
+		t.Fatalf("PurgeOldMessages: %v", err)
+	}
+	if deleted != 0 {
+		t.Fatalf("deleted = %d, want 0: newly failed message must survive the purge", deleted)
+	}
+	msg, err := s.GetMessage(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg == nil || msg.Status != MsgFailed || msg.MessageID != "<delayed-failed@purge.example.com>" {
+		t.Fatalf("message after purge = %+v, want the failed row intact", msg)
 	}
 }
 

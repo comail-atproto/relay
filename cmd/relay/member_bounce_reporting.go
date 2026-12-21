@@ -12,6 +12,7 @@ import (
 
 	"github.com/comail-atproto/comail-relay/pkg/admin"
 	"github.com/comail-atproto/comail-relay/pkg/featureflags"
+	"github.com/comail-atproto/comail-relay/pkg/relay"
 	"github.com/comail-atproto/comail-relay/pkg/relaystore"
 )
 
@@ -40,7 +41,11 @@ func (s *memberBounceReporting) GetBounceReporting(ctx context.Context, did stri
 	if err != nil {
 		return nil, err
 	}
-	result.Enabled = featureflags.OnFor(ctx, featureflags.ApplicationBounces, did)
+	enabled, preference, err := relay.ApplicationBounceDecision(ctx, s.store, did)
+	if err != nil {
+		return nil, err
+	}
+	result.Enabled = enabled
 	result.CanManage = control != nil && member.Status == relaystore.StatusActive && member.EmailVerified
 	if control != nil {
 		result.OptedIn = slices.Contains(control.DIDs, did)
@@ -61,6 +66,14 @@ func (s *memberBounceReporting) GetBounceReporting(ctx context.Context, did stri
 			result.Reason = "Application reporting is controlled by your operator."
 		}
 	}
+	if preference != nil {
+		result.OptedIn = preference.Enabled
+		result.CanDisable = preference.Enabled
+		if !featureflags.On(ctx, featureflags.ApplicationBouncePreferences) {
+			result.CanManage = false
+			result.Reason = "Application reporting is controlled by your operator."
+		}
+	}
 	routes, err := s.store.ListInboundRoutesByMember(ctx, did)
 	if err != nil {
 		return nil, err
@@ -71,7 +84,9 @@ func (s *memberBounceReporting) GetBounceReporting(ctx context.Context, did stri
 	}
 	owned := map[string]bool{}
 	for _, domain := range domains {
-		owned[domain.Domain] = true
+		if domain.DKIMSelector != "" && len(domain.DKIMRSAPriv) != 0 {
+			owned[domain.Domain] = true
+		}
 	}
 	for _, route := range routes {
 		if !route.Enabled || !route.RevokedAt.IsZero() || !owned[route.MatchDomain] {
@@ -126,6 +141,12 @@ func (s *memberBounceReporting) ownerControl() (*featureflags.Override, error) {
 }
 
 func (s *memberBounceReporting) SetBounceReporting(ctx context.Context, did string, enabled bool) (*relaystore.BounceReportingStatus, error) {
+	unlock, err := s.store.LockApplicationBounceReporting(ctx, did)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
 	// Share the operator writer lock. Re-read policy inside it so a concurrent
 	// operator restriction cannot be overwritten by an account request.
 	overrideWriteMu.Lock()
@@ -139,6 +160,19 @@ func (s *memberBounceReporting) SetBounceReporting(ctx context.Context, did stri
 	}
 	if enabled && !state.Configured {
 		return nil, admin.ErrBounceReportingUnconfigured
+	}
+	preference, err := s.store.GetApplicationBouncePreference(ctx, did)
+	if err != nil {
+		return nil, err
+	}
+	if preference != nil || featureflags.On(ctx, featureflags.ApplicationBouncePreferences) {
+		if state.OptedIn == enabled {
+			return state, nil
+		}
+		if err := s.store.SetApplicationBouncePreference(ctx, did, enabled); err != nil {
+			return nil, err
+		}
+		return s.GetBounceReporting(ctx, did)
 	}
 	before, err := s.ownerControl()
 	if err != nil {

@@ -24,15 +24,16 @@ func TestSQLOwnership(t *testing.T) {
 		owners[table] = "Accounts"
 	}
 	for _, table := range strings.Fields(`
-		member_mail_holds member_mail_state domain_mail_state api_key_mail_state alias_mail_state
-		delivery_senders messages feedback_events rate_counters domain_rate_counters suppressions provider_delivery_holds
-		send_test_results pds_submission_accounting relay_events inbound_messages dmarc_reports dmarc_records
-		verp_bounce_claims fbl_report_claims application_bounce_reports webhook_endpoints webhook_deliveries
+		member_mail_holds member_mail_state domain_mail_state api_key_mail_state alias_mail_state inbox_sending_pauses member_support_tiers
+		delivery_senders messages feedback_events complaint_deliveries rate_counters domain_rate_counters suppressions provider_delivery_holds
+		send_test_results pds_submission_accounting pds_local_delivery_targets relay_events inbound_messages dmarc_reports dmarc_records
+		verp_bounce_claims fbl_report_claims application_bounce_reports application_bounce_preferences webhook_endpoints webhook_deliveries
 		inbound_webhook_endpoints inbound_webhook_deliveries warmup_seed_addresses operator_warmup_sends
 		sentinel_profiles sentinel_window_fingerprints sentinel_recipient_attempts sentinel_alerts
 		sentinel_overrides sentinel_window_recipient_domains sentinel_hourly_baselines sentinel_alert_reviews account_cleanup_receipts
 		bypass_dids bypass_audit accounts_mail_receipts account_notice_receipts pending_notifications pending_revocations
-		pending_unrevocations lifetime_counters
+		pending_unrevocations lifetime_counters credit_budget_snapshot credit_budget_accounts credit_usage
+		credit_accepted_batches credit_batch_messages
 	`) {
 		owners[table] = "Relay"
 	}

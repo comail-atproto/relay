@@ -157,7 +157,10 @@ func (w *WarmupSender) requireSafetyPolicy(ctx context.Context, member *MemberWi
 	return nil
 }
 
-var ErrWarmupDomainNotOwned = errors.New("warmup sender domain is not operator-owned")
+var (
+	ErrWarmupDomainNotOwned   = errors.New("warmup sender domain is not operator-owned")
+	ErrWarmupDomainIneligible = errors.New("warmup sender domain is paused or has not passed the send-test gate")
+)
 
 func (w *WarmupSender) requireOwnedSenderDomain(domain string) error {
 	normalized := strings.ToLower(strings.TrimSpace(domain))
@@ -301,6 +304,61 @@ func (w *WarmupSender) SendOne(ctx context.Context, did string, recipientIdx int
 // the member detail page). Template and From address vary per recipient.
 // Returns the number sent and any per-recipient errors.
 func (w *WarmupSender) SendBatch(ctx context.Context, did string) (*WarmupResult, error) {
+	return w.SendBatchForDomain(ctx, did, "")
+}
+
+// ListMemberWarmupDomains returns enrolled domains cleared for operator warmup.
+func (w *WarmupSender) ListMemberWarmupDomains(ctx context.Context, did string) ([]string, error) {
+	member, err := w.memberLookup(ctx, did)
+	if err != nil {
+		return nil, err
+	}
+	if member == nil || member.DID != did || member.Status != relaystore.StatusActive {
+		return nil, nil
+	}
+	var domains []string
+	for _, domain := range member.Domains {
+		err := w.checkSelectedWarmupDomain(ctx, domain.Domain)
+		switch {
+		case err == nil:
+			domains = append(domains, domain.Domain)
+		case errors.Is(err, ErrWarmupDomainNotOwned), errors.Is(err, ErrWarmupDomainIneligible):
+			continue
+		default:
+			return nil, err
+		}
+	}
+	return domains, nil
+}
+
+func (w *WarmupSender) checkSelectedWarmupDomain(ctx context.Context, domain string) error {
+	if err := w.requireOwnedSenderDomain(domain); err != nil {
+		return err
+	}
+	if w.warmupEligibilityCheck == nil {
+		return fmt.Errorf("warmup eligibility check unavailable")
+	}
+	eligible, err := w.warmupEligibilityCheck(ctx, domain)
+	if err != nil {
+		return fmt.Errorf("check warmup eligibility: %w", err)
+	}
+	if !eligible {
+		return ErrWarmupDomainIneligible
+	}
+	if w.domainPauseCheck != nil {
+		paused, _, err := w.domainPauseCheck(ctx, domain)
+		if err != nil {
+			return fmt.Errorf("check warmup pause: %w", err)
+		}
+		if paused {
+			return ErrWarmupDomainIneligible
+		}
+	}
+	return nil
+}
+
+// SendBatchForDomain accepts an enrolled domain or defaults to the primary domain.
+func (w *WarmupSender) SendBatchForDomain(ctx context.Context, did, selected string) (*WarmupResult, error) {
 	seeds, err := w.activeSeedAddresses(ctx)
 	if err != nil {
 		return nil, err
@@ -317,14 +375,31 @@ func (w *WarmupSender) SendBatch(ctx context.Context, did string) (*WarmupResult
 		return nil, fmt.Errorf("member %s not found or has no domains", did)
 	}
 	domain := member.Domains[0]
-	if err := w.requireOwnedSenderDomain(domain.Domain); err != nil {
+	if selected != "" {
+		if member.DID != did || member.Status != relaystore.StatusActive {
+			return nil, ErrWarmupDomainNotOwned
+		}
+		matched := false
+		for _, candidate := range member.Domains {
+			if strings.EqualFold(candidate.Domain, selected) {
+				domain, matched = candidate, true
+				break
+			}
+		}
+		if !matched {
+			return nil, ErrWarmupDomainNotOwned
+		}
+		if err := w.checkSelectedWarmupDomain(ctx, domain.Domain); err != nil {
+			return nil, err
+		}
+	} else if err := w.requireOwnedSenderDomain(domain.Domain); err != nil {
 		log.Printf("warmup.blocked_unowned_domain: did=%s domain=%s", loghash.ForLog(did), domain.Domain)
 		return nil, err
 	}
 
 	// Pause gate. Same semantics as SendOne: skip
 	// silently on pause, log on transient lookup failure and continue.
-	if w.domainPauseCheck != nil {
+	if selected == "" && w.domainPauseCheck != nil {
 		paused, reason, err := w.domainPauseCheck(ctx, domain.Domain)
 		if err != nil {
 			log.Printf("warmup.pause_check_error: did=%s domain=%s err=%v",
@@ -337,7 +412,7 @@ func (w *WarmupSender) SendBatch(ctx context.Context, did string) (*WarmupResult
 	}
 
 	// Send-test gate. Same semantics as SendOne.
-	if w.warmupEligibilityCheck != nil {
+	if selected == "" && w.warmupEligibilityCheck != nil {
 		eligible, err := w.warmupEligibilityCheck(ctx, domain.Domain)
 		if err != nil {
 			log.Printf("warmup.eligibility_check_error: did=%s domain=%s err=%v",
@@ -378,6 +453,11 @@ func (w *WarmupSender) SendBatch(ctx context.Context, did string) (*WarmupResult
 
 		if err := w.requireSafetyPolicy(ctx, member, domain.Domain); err != nil {
 			return result, err
+		}
+		if selected != "" {
+			if err := w.checkSelectedWarmupDomain(ctx, domain.Domain); err != nil {
+				return result, err
+			}
 		}
 		if err := w.sendMessage(ctx, did, from, to, msgID, msg, tmpl.subject, relaystore.OpWarmupOurDomain, domain); err != nil {
 			result.Failed++

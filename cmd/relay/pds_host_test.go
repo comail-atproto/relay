@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 )
 
@@ -73,6 +74,120 @@ func TestPDSHostAcceptsOnlyMatchingUnfinishedDecision(t *testing.T) {
 	state.Decisions[0].Result = []pdsOutcome{{Recipient: "bob@example.test", Status: "accepted", SMTPCode: 250}}
 	if _, err := host.claim(t.Context(), target, claim); err == nil {
 		t.Fatal("accepted a decision with an existing result")
+	}
+}
+
+func TestPDSHostClaimMessage(t *testing.T) {
+	target := pdsTarget{ProviderID: "provider", RepoDID: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"}
+	claim := pdsClaim{OperationID: "op", RequestDigest: "digest", Attempt: 1, ClaimToken: "token", Recipients: []string{"bob@example.test"}}
+	sum := sha256.Sum256([]byte(claim.ClaimToken))
+	state := pdsState{
+		SubmissionID: "submission", OperationID: claim.OperationID, RequestDigest: claim.RequestDigest, Attempt: claim.Attempt,
+		Intent:    pdsIntent{OperationID: claim.OperationID, LogicalMessageID: "logical", Fingerprint: "fingerprint"},
+		Decisions: []pdsDecision{{Attempt: claim.Attempt, Decision: "send", ClaimTokenSHA256: "sha256-" + hex.EncodeToString(sum[:]), ClaimedAt: "2026-11-10T12:00:00Z", Recipients: claim.Recipients}},
+	}
+	const snapshot = "sha256-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	for _, tc := range []struct {
+		mode     string
+		header   string
+		snapshot string
+		want     string
+	}{
+		{"combined", "1", "", "synthetic"},
+		{"legacy", "1", "", "synthetic"},
+		{"null message", "1", "", "synthetic"},
+		{"accounting", "revalidate", "", "synthetic"},
+		{"unchanged", "revalidate", snapshot, "synthetic"},
+		{"changed", "revalidate", snapshot, "fresh"},
+		{"moved", "revalidate", snapshot, ""},
+		{"wrong snapshot", "revalidate", snapshot, ""},
+		{"wrong confirmation", "revalidate", snapshot, ""},
+		{"missing confirmation", "revalidate", snapshot, ""},
+		{"wrong attempt", "1", "", ""},
+		{"wrong target", "1", "", ""},
+		{"empty message", "1", "", ""},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			var reads atomic.Int32
+			mode := tc.mode
+			request := claim
+			request.readAfterPreparation = tc.header == "revalidate"
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				message := map[string]any{"version": 3, "providerId": target.ProviderID, "target": target, "submissionId": "submission",
+					"operationId": "op", "attempt": 1, "logicalMessageId": "logical", "fingerprint": "fingerprint", "raw": []byte("synthetic")}
+				if r.URL.Path == "/v3/submissions/message" {
+					reads.Add(1)
+					if tc.snapshot != "" {
+						delete(message, "raw")
+						message["snapshotId"] = snapshot
+						switch mode {
+						case "changed":
+							delete(message, "snapshotId")
+							message["raw"] = []byte("fresh")
+						case "moved":
+							w.WriteHeader(http.StatusConflict)
+							return
+						case "wrong snapshot":
+							message["snapshotId"] = snapshot[:len(snapshot)-1] + "0"
+						case "wrong confirmation":
+							message["attempt"] = 2
+						case "missing confirmation":
+							delete(message, "snapshotId")
+						}
+					}
+					if got := r.Header.Get("X-Comail-Claim-Snapshot"); got != tc.snapshot {
+						t.Errorf("unexpected snapshot header %q", got)
+					}
+					json.NewEncoder(w).Encode(message)
+					return
+				}
+				if r.URL.Path != "/v3/submissions/claim" || r.Header.Get("X-Comail-Claim-Message") != tc.header {
+					t.Errorf("unexpected claim path or header, want X-Comail-Claim-Message %q", tc.header)
+				}
+				response := map[string]any{"version": 3, "providerId": target.ProviderID, "target": target, "claimToken": claim.ClaimToken, "result": state}
+				if tc.snapshot != "" {
+					message["snapshotId"] = snapshot
+				}
+				if mode != "legacy" && mode != "accounting" {
+					response["message"] = message
+				}
+				switch mode {
+				case "null message":
+					response["message"] = nil
+				case "wrong attempt":
+					message["attempt"] = 2
+				case "wrong target":
+					message["target"] = pdsTarget{ProviderID: "different"}
+				case "empty message":
+					message["raw"] = []byte{}
+				}
+				json.NewEncoder(w).Encode(response)
+			}))
+			defer server.Close()
+			host, err := newPDSHost(server.URL, "synthetic-relay-token", server.Client())
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := host.claim(t.Context(), target, request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := host.message(t.Context(), target, request, got)
+			if tc.want != "" {
+				if err != nil || string(raw) != tc.want {
+					t.Fatalf("got %q, %v; want %q", raw, err, tc.want)
+				}
+			} else if err == nil || raw != nil {
+				t.Fatalf("expected no message, got %q, %v", raw, err)
+			}
+			var expected int32
+			if mode == "legacy" || mode == "null message" || request.readAfterPreparation {
+				expected = 1
+			}
+			if reads.Load() != expected {
+				t.Fatalf("separate message reads: %d", reads.Load())
+			}
+		})
 	}
 }
 

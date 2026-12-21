@@ -254,9 +254,10 @@ type PendingEnrollment struct {
 
 // MemberDomain represents a sending domain registered under a member DID.
 type MemberDomain struct {
-	Domain     string
-	DID        string
-	APIKeyHash []byte
+	Domain      string
+	DID         string
+	OwnershipID string `json:"-"`
+	APIKeyHash  []byte
 	// DKIM private keys are PKCS8 DER. Encrypted at rest with AES-256-GCM
 	// when RELAY_PII_KEY is configured. Legacy raw PKCS8 remains readable.
 	DKIMRSAPriv  []byte // RSA-2048 private key (PKCS8)
@@ -362,6 +363,10 @@ type Store struct {
 	accountsDB          *sql.DB
 	memberStateNotifier MemberStateNotifier
 	stateMu             sync.Mutex // serializes lifecycle read/change/outbox transactions
+
+	applicationBounceMu    sync.Mutex
+	applicationBounceLocks map[string]*applicationBounceLock
+
 	// operatorWarmupDomains is an immutable, deployment-scoped exact sender
 	// allowlist. It is initialized before migrations and never widened from
 	// member enrollment or process-global mutable state. A nil or empty option
@@ -372,6 +377,18 @@ type Store struct {
 	busyRecorder          BusyRecorder // optional; counts SQLITE_BUSY errors at hot writers
 	piiKey                PIIKey       // optional; encrypts private fields at rest when set
 	piiMode               PIIMode
+
+	creditClockMu sync.RWMutex     // protects creditNow
+	creditNow     func() time.Time // nil means time.Now
+	// unsavedCreditBudgetSnapshot is set when Relay dropped a valid
+	// Accounts snapshot on a local save error. It keeps outage overdraft
+	// closed until ReplaceCreditBudgets commits a fresh snapshot.
+	unsavedCreditBudgetSnapshot atomic.Bool
+	// creditOutageSince is the first failed budget poll's time, in Unix
+	// nanoseconds. It is deliberately in memory only: a restarted process
+	// must defer retryably against an expired snapshot until its own first
+	// poll saves a fresh snapshot or records a live outage.
+	creditOutageSince atomic.Int64
 }
 
 // StoreOptions controls deployment-scoped store behavior. The warmup domain
@@ -564,18 +581,44 @@ func (s *Store) migrate() error {
 			return fmt.Errorf("drop legacy account tables: %w", err)
 		}
 	}
+	if err := s.migrateInboxSendingPauses(); err != nil {
+		return fmt.Errorf("create Inbox sending pause table: %w", err)
+	}
+	if err := s.migrateCreditBilling(); err != nil {
+		return fmt.Errorf("create credit billing tables: %w", err)
+	}
+	if err := s.migrateSupportTiers(); err != nil {
+		return err
+	}
 	complete, err := s.schemaMigrationComplete(CurrentSchemaVersion)
 	if err != nil {
 		return err
 	}
+	if !complete {
+		if err := s.migrateMailSchema(); err != nil {
+			return err
+		}
+	}
+	if err := s.migrateSendingSafetyAges(); err != nil {
+		return fmt.Errorf("add sending safety age fields: %w", err)
+	}
+	if err := s.migrateComplaintDeliveries(); err != nil {
+		return err
+	}
 	if complete {
+		if err := s.migratePDSAccounting(); err != nil {
+			return err
+		}
 		if err := s.migrateInboxDomainClaims(); err != nil {
 			return err
 		}
+		if err := s.migrateDKIMRotationColumns(); err != nil {
+			return err
+		}
+		if err := s.migrateSentinel(); err != nil {
+			return err
+		}
 		return s.migrateApplicationBounces()
-	}
-	if err := s.migrateMailSchema(); err != nil {
-		return err
 	}
 	if err := s.RecordSchemaVersion("Protect hosted Inbox delivery metadata", ""); err != nil {
 		return err
@@ -633,12 +676,9 @@ func (s *Store) migrateMailSchema() error {
 			PRIMARY KEY (member_did, window_type, window_start)
 		);
 
-		-- Per-(DID,domain) rate counters for the per-domain warming gate
-		-- (chainlink #929). Separate from rate_counters (the per-account
-		-- ceiling) so the account-wide limit is untouched. Each sending
-		-- domain ramps on its own member_domains.created_at; a send is
-		-- allowed only if it's under BOTH this per-domain warming cap and
-		-- the per-account cap (stricter wins).
+		-- Each sending domain starts warming at member_domains.created_at.
+		-- Its own counters keep that schedule separate from the account limit.
+		-- A send must be within both the domain and account limits.
 		CREATE TABLE IF NOT EXISTS domain_rate_counters (
 			member_did   TEXT NOT NULL,
 			domain       TEXT NOT NULL,
@@ -706,12 +746,11 @@ func (s *Store) migrateMailSchema() error {
 		CREATE INDEX IF NOT EXISTS idx_member_review_notes_did ON member_review_notes(member_did);
 		CREATE INDEX IF NOT EXISTS idx_member_review_notes_reviewed_at ON member_review_notes(reviewed_at);
 
-		-- operator_action_audit (chainlink #1240): append-only "who did what"
-		-- trail for admin-portal MUTATIONS. actor is the AUTHENTICATED operator
-		-- (DID for atproto sessions, login for Tailscale, 'machine' for bearer,
-		-- 'unknown' if absent) — never a spoofable form field. action is a short
-		-- verb (e.g. warming_override.set); target the affected entity (DID/
-		-- domain/recipient); detail a human note.
+		-- Append-only log of changes made through the admin portal.
+		-- actor comes from authentication: a DID for atproto, a Tailscale login,
+		-- 'machine' for bearer auth, or 'unknown' if no identity is available.
+		-- action names the change, target identifies the affected account,
+		-- domain, or recipient, and detail records the operator's note.
 		CREATE TABLE IF NOT EXISTS operator_action_audit (
 			id           INTEGER PRIMARY KEY AUTOINCREMENT,
 			actor        TEXT NOT NULL DEFAULT '',
@@ -753,12 +792,10 @@ func (s *Store) migrateMailSchema() error {
 		CREATE INDEX IF NOT EXISTS idx_provider_delivery_holds_recent
 			ON provider_delivery_holds(id DESC);
 
-		-- Admin-table performance index batch (chainlink #1290). Backs the
-		-- sorts + filters the admin list views use: Members status filter +
-		-- created_at sort; Bounces (messages) status + created_at sort; the
-		-- Bounces per-row feedback_events correlated subqueries; Suppressions
-		-- default created_at sort. All idempotent (IF NOT EXISTS) + safe on
-		-- existing DBs.
+		-- These indexes support status filters and date sorting in Members
+		-- and Bounces, feedback lookups for each bounce, and the default date
+		-- order in Suppressions. IF NOT EXISTS keeps startup safe on existing
+		-- databases.
 		CREATE INDEX IF NOT EXISTS idx_messages_status_created ON messages(status, created_at);
 		CREATE INDEX IF NOT EXISTS idx_feedback_events_msg_member ON feedback_events(message_id, member_did);
 		CREATE INDEX IF NOT EXISTS idx_suppressions_created ON suppressions(created_at);
@@ -795,6 +832,9 @@ func (s *Store) migrateMailSchema() error {
 		return fmt.Errorf("create account receipts: %w", err)
 	}
 	if err := s.migrateInboxDomainClaims(); err != nil {
+		return err
+	}
+	if err := s.migrateDKIMRotationColumns(); err != nil {
 		return err
 	}
 	if err := s.migrateSentinelReviews(); err != nil {

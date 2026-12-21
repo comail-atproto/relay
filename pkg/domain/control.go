@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"time"
 )
 
 // ErrControlUnavailable means current domain control could not be determined
@@ -34,13 +35,20 @@ type HandleResolver interface {
 
 // Verifier checks whether a DID controls a given domain.
 type Verifier struct {
-	handles HandleResolver
-	txt     TXTResolver
+	handles    HandleResolver
+	txt        TXTResolver
+	forSending bool
 }
 
 // NewVerifier creates a domain control verifier.
 func NewVerifier(handles HandleResolver, txt TXTResolver) *Verifier {
 	return &Verifier{handles: handles, txt: txt}
+}
+
+// NewSenderVerifier can use whichever live proof succeeds first. The console
+// needs a stable choice because it tells members which DNS record to keep.
+func NewSenderVerifier(handles HandleResolver, txt TXTResolver) *Verifier {
+	return &Verifier{handles: handles, txt: txt, forSending: true}
 }
 
 // ControlRecordName returns the full _atmos-control DNS name. Marque writes
@@ -50,11 +58,83 @@ func ControlRecordName(domain string) string {
 }
 
 // Verify tries a matching handle, _atmos-control TXT, then _atproto TXT.
+// The shared domain checks its dedicated control record first. When sending,
+// a slow response can overlap the handle and _atproto checks.
 // It returns the first successful method: handle, atmos-control or dns-txt.
 // If none passes, unresolved lookup errors return ErrControlUnavailable;
 // definitive absence or mismatched proofs return false without an error.
 func (v *Verifier) Verify(ctx context.Context, did, domain string) (bool, string, error) {
+	if !v.forSending || !strings.EqualFold(domain, "comail.at") {
+		return v.verifyBindings(ctx, did, domain)
+	}
+
+	// Give the common TXT proof a head start. If it is slow, keep the
+	// original request alive while checking independent proofs.
+	var cancel context.CancelFunc
+	delay := 2 * time.Second
+	if deadline, ok := ctx.Deadline(); ok {
+		delay = min(delay, time.Until(deadline)/2)
+		// Leave the caller time to report a temporary verification failure.
+		ctx, cancel = context.WithDeadline(ctx, deadline.Add(-min(delay, time.Millisecond)))
+	} else {
+		ctx, cancel = context.WithCancel(ctx)
+	}
+	defer cancel()
+	type result struct {
+		ok     bool
+		method string
+		err    error
+	}
+	results := make(chan result, 2)
+	go func() {
+		ok, err := v.txtClaimsDID(ctx, ControlRecordName(domain), did)
+		if definitivelyAbsent(err) {
+			err = nil
+		}
+		results <- result{ok, "atmos-control", err}
+	}()
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	startFallback := timer.C
 	var unavailable []error
+	for len(unavailable) < 2 {
+		select {
+		case proof := <-results:
+			if proof.ok {
+				return true, proof.method, nil
+			}
+			unavailable = append(unavailable, proof.err)
+		case <-startFallback:
+		case <-ctx.Done():
+			return false, "", fmt.Errorf("%w: %w", ErrControlUnavailable, ctx.Err())
+		}
+		if startFallback != nil {
+			startFallback = nil
+			go func() {
+				ok, method, err := v.verifyBindings(ctx, did, domain)
+				results <- result{ok, method, err}
+			}()
+		}
+	}
+	if err := errors.Join(unavailable...); err != nil {
+		return false, "", fmt.Errorf("%w: %w", ErrControlUnavailable, err)
+	}
+	return false, "", nil
+}
+
+func (v *Verifier) verifyBindings(ctx context.Context, did, domain string) (bool, string, error) {
+	var unavailable []error
+	checkControl := func() bool {
+		claimed, err := v.txtClaimsDID(ctx, ControlRecordName(domain), did)
+		if err != nil && !definitivelyAbsent(err) {
+			unavailable = append(unavailable, fmt.Errorf("lookup %s: %w", ControlRecordName(domain), err))
+		}
+		return err == nil && claimed
+	}
+	shared := strings.EqualFold(domain, "comail.at")
+	if shared && !v.forSending && checkControl() {
+		return true, "atmos-control", nil
+	}
 
 	handle, err := v.handles.ResolveHandle(ctx, did)
 	if err == nil && handle != "" && handleMatchesDomain(handle, domain) {
@@ -68,16 +148,12 @@ func (v *Verifier) Verify(ctx context.Context, did, domain string) (bool, string
 	}
 
 	// This proof is independent of atproto handle ownership.
-	claimed, err := v.txtClaimsDID(ctx, ControlRecordName(domain), did)
-	if err == nil && claimed {
+	if !shared && checkControl() {
 		return true, "atmos-control", nil
-	}
-	if err != nil && !definitivelyAbsent(err) {
-		unavailable = append(unavailable, fmt.Errorf("lookup %s: %w", ControlRecordName(domain), err))
 	}
 
 	atprotoName := "_atproto." + domain
-	claimed, err = v.txtClaimsDID(ctx, atprotoName, did)
+	claimed, err := v.txtClaimsDID(ctx, atprotoName, did)
 	if err == nil && claimed {
 		return true, "dns-txt", nil
 	}

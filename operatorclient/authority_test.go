@@ -6,9 +6,19 @@ import (
 	"context"
 	"errors"
 	"os"
+	"reflect"
 	"testing"
 	"time"
 )
+
+func TestWarmupDomainMethodsAreOptional(t *testing.T) {
+	runtime := reflect.TypeFor[OperatorRuntime]()
+	for _, name := range []string{"ListMemberWarmupDomains", "SendWarmupForDomain"} {
+		if _, ok := runtime.MethodByName(name); ok {
+			t.Errorf("OperatorRuntime requires %s", name)
+		}
+	}
+}
 
 // The owning module starts the real authority and runs this probe. Standalone
 // SDK tests stay independent of SQLite and the application implementation.
@@ -29,6 +39,11 @@ func TestAuthoritySocket(t *testing.T) {
 	}
 	if err := runtime.CheckCompatibility(ctx); err != nil {
 		t.Fatal(err)
+	}
+	for _, name := range []string{"ListMemberWarmupDomains", "SendWarmupForDomain"} {
+		if err := wire.RequireMethods(ctx, name); !errors.Is(err, ErrUnsupported) {
+			t.Fatalf("base runtime advertises %s: %v", name, err)
+		}
 	}
 	if _, err := client.Stats(t.Context()); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("service credential granted read: %v", err)

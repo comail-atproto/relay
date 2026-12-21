@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/mail"
 	"net/smtp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -62,12 +63,20 @@ var (
 	// queued entry. Cancellation/undo is member-scoped: a member may only
 	// cancel their own queued message, never another member's.
 	ErrNotOwner = errors.New("relay: queued message belongs to another member")
+	// ErrQueueFull is returned when the delivery queue has no room for a
+	// batch. Callers treat it as a retryable pre-queue rejection: no message
+	// was accepted, so reserved quota is refunded.
+	ErrQueueFull = errors.New("delivery queue full")
 )
 
 // QueueEntry represents a message waiting for delivery.
 type QueueEntry struct {
 	inboxPDS   bool // Set only for an authenticated synchronous Inbox delivery.
 	inboxAlias bool // Set only with inboxPDS, for an alias sender that Inbox authorized.
+	// localDeliver is set only with inboxPDS. It writes to an Inbox mailbox
+	// without SMTP, or reports false to leave the recipient on SMTP.
+	localDeliver func(context.Context, *QueueEntry) (DeliveryResult, bool)
+	PDSDomain    *PDSDeliveryDomain `json:"-"`
 
 	ID        int64
 	From      string // envelope sender (VERP Return-Path)
@@ -131,6 +140,10 @@ type DeliveryResult struct {
 	// path was faked out by a test seam. Recorded into
 	// atmosphere_relay_delivery_tls_total by the queue worker.
 	TLSOutcome string
+	retryStage string // Fixed stage for a temporary delivery failure.
+	// LocalReceipt is the digest of a verified Inbox receipt. It marks a
+	// "sent" result that skipped SMTP and so has no SMTP code.
+	LocalReceipt string
 }
 
 // DeliveryStatusUndeliverable is a terminal local classification for a
@@ -151,8 +164,8 @@ var errDeliveryUncertain = errors.New("SMTP acceptance unknown")
 // therefore excluded from member bounce reputation and auto-pause decisions.
 const DeliveryStatusProviderBlocked = "provider_blocked"
 
-// DeliveryStatusProviderHeld is a non-terminal local deferral. No SMTP
-// connection was opened because a durable provider circuit breaker is active.
+// DeliveryStatusProviderHeld is a non-terminal deferral when a provider hold
+// prevents normal delivery or its state cannot be checked.
 const DeliveryStatusProviderHeld = "provider_held"
 
 // DeliveryStatusProviderHoldExpired is the terminal local result after a held
@@ -198,6 +211,9 @@ type DeliverFunc func(ctx context.Context, entry *QueueEntry, relayDomain string
 // before an entry leaves the relay. Operator/internal entries may return nil.
 type ReleaseAuthorizer func(ctx context.Context, entry *QueueEntry) error
 
+// ErrSendingPaused holds queued mail without consuming its retry budget.
+var ErrSendingPaused = errors.New("relay: sender is temporarily paused by an operator")
+
 // ReleaseAuthorizationError gives the queue stable retry semantics without
 // coupling the delivery package to account, label, or domain-control types.
 type ReleaseAuthorizationError struct {
@@ -220,9 +236,10 @@ func (e *ReleaseAuthorizationError) Unwrap() error { return e.Err }
 
 // Queue manages outbound message delivery with retries.
 type Queue struct {
-	mu      sync.Mutex
-	entries []*QueueEntry
-	notify  chan struct{}
+	mu        sync.Mutex
+	entries   []*QueueEntry
+	admitting int
+	notify    chan struct{}
 
 	onDelivery        OnDeliveryFunc
 	deliverFunc       DeliverFunc
@@ -380,9 +397,35 @@ func (q *Queue) DeliverInboxAliasPDS(ctx context.Context, entry *QueueEntry) Del
 	return q.DeliverPDS(ctx, &copy)
 }
 
+// DeliverInboxLocalPDS is DeliverInboxPDS for a recipient that may be another
+// Inbox mailbox. After the same release check, local runs in place of the MX
+// lookup and SMTP session. When local reports false, SMTP delivers as usual.
+func (q *Queue) DeliverInboxLocalPDS(ctx context.Context, entry *QueueEntry, local func(context.Context, *QueueEntry) (DeliveryResult, bool)) DeliveryResult {
+	copy := *entry
+	copy.localDeliver = local
+	return q.DeliverInboxPDS(ctx, &copy)
+}
+
 // DeliverPDS makes one synchronous delivery without placing the message in the spool.
 func (q *Queue) DeliverPDS(ctx context.Context, entry *QueueEntry) DeliveryResult {
+	started := time.Now()
 	result := DeliveryResult{EntryID: entry.ID, MemberDID: entry.MemberDID, Recipient: entry.To.Email}
+	defer func() {
+		stage := result.retryStage
+		switch result.Status {
+		case DeliveryStatusAuthorizationDeferred:
+			stage = "authorization"
+		case DeliveryStatusProviderHeld:
+			stage = "provider_hold"
+		case "deferred":
+			if stage == "" {
+				stage = "unknown"
+			}
+		default:
+			return
+		}
+		log.Printf("delivery.pds_retry: stage=%s smtp_code=%d elapsed_ms=%d", stage, result.SMTPCode, time.Since(started).Milliseconds())
+	}()
 	if entry.MemberDID == "" || q.releaseAuthorizer == nil {
 		result.Status = DeliveryStatusAuthorizationDeferred
 		return result
@@ -400,7 +443,15 @@ func (q *Queue) DeliverPDS(ctx context.Context, entry *QueueEntry) DeliveryResul
 		}
 		return result
 	}
-	result = q.pdsDeliverFunc(ctx, entry, q.relayDomain)
+	handled := false
+	if entry.localDeliver != nil {
+		if result, handled = entry.localDeliver(ctx, entry); handled && result.Status == "deferred" {
+			result.retryStage = "local_delivery"
+		}
+	}
+	if !handled {
+		result = q.pdsDeliverFunc(ctx, entry, q.relayDomain)
+	}
 	result.Error = loghash.ScrubAddresses(result.Error)
 	if q.onDelivery != nil {
 		switch result.Status {
@@ -429,7 +480,7 @@ func (q *Queue) Enqueue(entry *QueueEntry) error {
 	}
 
 	q.mu.Lock()
-	if q.maxSize > 0 && len(q.entries) >= q.maxSize {
+	if !q.hasCapacityLocked(1) {
 		q.mu.Unlock()
 		// Remove the spool file we just wrote — the SMTP session will get a 4xx
 		// and the client will retry. If we leave the spool file, it gets reloaded
@@ -437,7 +488,7 @@ func (q *Queue) Enqueue(entry *QueueEntry) error {
 		if q.spool != nil {
 			q.spool.Remove(entry.ID)
 		}
-		return fmt.Errorf("delivery queue full (%d messages)", q.maxSize)
+		return fmt.Errorf("%w (%d messages)", ErrQueueFull, q.maxSize)
 	}
 	entry.NextRetry = time.Now()
 	// Undo-send window: when configured, hold the
@@ -449,12 +500,8 @@ func (q *Queue) Enqueue(entry *QueueEntry) error {
 		entry.HoldUntil = time.Now().Add(q.undoSendWindow)
 	}
 	q.entries = append(q.entries, entry)
-	depth := len(q.entries)
+	q.updateDepthLocked()
 	q.mu.Unlock()
-
-	if q.metrics != nil {
-		q.metrics.DeliveryQueueDepth.Set(float64(depth))
-	}
 
 	// Non-blocking notify
 	select {
@@ -546,12 +593,8 @@ func (q *Queue) cancelBeforeRelease(id int64, memberDID string) error {
 	// weakly, which is fine — processReady sorts nothing and LoadSpool
 	// re-sorts on restart).
 	q.entries = append(q.entries[:idx], q.entries[idx+1:]...)
-	depth := len(q.entries)
+	q.updateDepthLocked()
 	q.mu.Unlock()
-
-	if q.metrics != nil {
-		q.metrics.DeliveryQueueDepth.Set(float64(depth))
-	}
 
 	// Delete the spool file so a restart can't resurrect the message.
 	// Logged on failure rather than returned: the in-memory cancel is
@@ -598,6 +641,7 @@ func (q *Queue) LoadSpool() (int, error) {
 		e.NextRetry = time.Now()
 		q.entries = append(q.entries, e)
 	}
+	q.updateDepthLocked()
 	q.mu.Unlock()
 
 	if len(entries) > 0 {
@@ -627,7 +671,11 @@ func (q *Queue) HasCapacity(n int) bool {
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return len(q.entries)+n <= q.maxSize
+	return q.hasCapacityLocked(n)
+}
+
+func (q *Queue) hasCapacityLocked(n int) bool {
+	return q.maxSize == 0 || len(q.entries)+q.admitting+n <= q.maxSize
 }
 
 // WakeProvider makes locally held entries for provider immediately eligible
@@ -678,97 +726,98 @@ func (q *Queue) HeldDepth(provider string) int {
 	return count
 }
 
-// Run processes the queue until the context is cancelled.
-//
-// Scheduling granularity: a ScheduledFor entry is
-// released within one housekeeping tick of its time. queueHousekeepingInterval
-// (30s) is fine for minute-granularity send-later; we deliberately do NOT
-// add a busy-wait or a per-entry timer. processReady re-evaluates every
-// gate on each tick and on every notify, so a scheduled entry simply sits
-// in `remaining` until now >= ScheduledFor, then flows out the next tick.
+// Run claims a ready recipient whenever a worker is free. The ticker wakes
+// scheduled and deferred mail even when no new submissions arrive.
 func (q *Queue) Run(ctx context.Context) error {
-	timer := time.NewTimer(queueHousekeepingInterval)
-	defer timer.Stop()
-	for {
+	ticker := time.NewTicker(queueHousekeepingInterval)
+	defer ticker.Stop()
+	finished := make(chan struct{}, q.workers)
+	active := 0
+	defer func() {
+		for active > 0 {
+			<-finished
+			active--
+		}
+	}()
+
+	var lastSender string
+	for ctx.Err() == nil {
+		for active < q.workers && ctx.Err() == nil {
+			entry := q.takeReady(time.Now(), lastSender)
+			if entry == nil {
+				break
+			}
+			lastSender = entry.MemberDID
+			active++
+			go func() {
+				q.deliver(ctx, entry)
+				finished <- struct{}{}
+			}()
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-finished:
+			active--
 		case <-q.notify:
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
-			timer.Reset(queueHousekeepingInterval)
-			q.processReady(ctx)
-		case <-timer.C:
-			timer.Reset(queueHousekeepingInterval)
-			q.processReady(ctx)
+		case <-ticker.C:
 		}
 	}
+	return ctx.Err()
 }
 
-func (q *Queue) processReady(ctx context.Context) {
-	now := time.Now()
+// takeReady rotates through eligible senders in DID order. Within one sender,
+// the first eligible entry wins. Only the claimed recipient leaves the queue.
+func (q *Queue) takeReady(now time.Time, lastSender string) *QueueEntry {
 	q.mu.Lock()
-	var ready []*QueueEntry
-	var remaining []*QueueEntry
-	for _, e := range q.entries {
-		// Delivery waits for both the scheduled send time and the end of
-		// the undo window.
-		//   - NextRetry:    the retry/defer backoff (pre-existing)
-		//   - ScheduledFor: send-later wall-clock (zero = no constraint)
-		//   - HoldUntil:    undo-send hold window (zero = no constraint)
-		// A zero ScheduledFor/HoldUntil is !After(now) so legacy entries
-		// (and any spool file from a pre-#1365 binary, which loads these
-		// as zero) remain immediately eligible — no behavior change.
-		if !e.NextRetry.After(now) && !e.ScheduledFor.After(now) && !e.HoldUntil.After(now) {
-			ready = append(ready, e)
-		} else {
-			remaining = append(remaining, e)
-		}
-	}
-	q.entries = remaining
-	depth := len(remaining)
-	q.mu.Unlock()
-
-	if q.metrics != nil {
-		q.metrics.DeliveryQueueDepth.Set(float64(depth))
-	}
-
-	if len(ready) == 0 {
-		return
-	}
-
-	// Use a semaphore to limit concurrent deliveries
-	sem := make(chan struct{}, q.workers)
-	var wg sync.WaitGroup
-
-	for _, entry := range ready {
-		if ctx.Err() != nil {
-			// Re-queue unprocessed entries on shutdown
-			q.mu.Lock()
-			q.entries = append(q.entries, entry)
-			q.mu.Unlock()
+	defer q.mu.Unlock()
+	first, next := -1, -1
+	for i, e := range q.entries {
+		if e.NextRetry.After(now) || e.ScheduledFor.After(now) || e.HoldUntil.After(now) {
 			continue
 		}
-
-		wg.Add(1)
-		sem <- struct{}{} // acquire worker slot
-		go func(e *QueueEntry) {
-			defer wg.Done()
-			defer func() { <-sem }() // release worker slot
-			q.deliver(ctx, e)
-		}(entry)
+		if first < 0 || e.MemberDID < q.entries[first].MemberDID {
+			first = i
+		}
+		if e.MemberDID > lastSender && (next < 0 || e.MemberDID < q.entries[next].MemberDID) {
+			next = i
+		}
 	}
+	if next < 0 {
+		next = first
+	}
+	if next < 0 {
+		return nil
+	}
+	entry := q.entries[next]
+	q.entries = slices.Delete(q.entries, next, next+1)
+	q.updateDepthLocked()
+	return entry
+}
 
-	wg.Wait()
+func (q *Queue) updateDepthLocked() {
+	if q.metrics != nil {
+		q.metrics.DeliveryQueueDepth.Set(float64(len(q.entries)))
+	}
 }
 
 func (q *Queue) deliver(ctx context.Context, entry *QueueEntry) {
 	deliverCtx, cancel := context.WithTimeout(ctx, q.deliveryTimeout)
 	defer cancel()
+	var authorizationErr error
+	if q.releaseAuthorizer != nil && entry.MemberDID != "" {
+		authorizationErr = q.releaseAuthorizer(deliverCtx, entry)
+	}
+	if errors.Is(authorizationErr, ErrSendingPaused) {
+		// Leave the spool's ready file in place. Restart can retry it without
+		// mistaking an operator hold for an uncertain SMTP attempt.
+		q.mu.Lock()
+		entry.NextRetry = time.Now().Add(q.retryBackoffs[0])
+		q.entries = append(q.entries, entry)
+		q.updateDepthLocked()
+		q.mu.Unlock()
+		return
+	}
 	if q.spool != nil {
 		file, err := q.spool.beginAttempt(entry.ID)
 		if err != nil {
@@ -778,27 +827,23 @@ func (q *Queue) deliver(ctx context.Context, entry *QueueEntry) {
 		defer file.Close()
 	}
 	var result DeliveryResult
-	if q.releaseAuthorizer != nil && entry.MemberDID != "" {
-		if err := q.releaseAuthorizer(deliverCtx, entry); err != nil {
-			var authErr *ReleaseAuthorizationError
-			temporary := true
-			reason := "authorization_unavailable"
-			if errors.As(err, &authErr) {
-				temporary = authErr.Temporary
-				if authErr.Reason != "" {
-					reason = authErr.Reason
-				}
+	if authorizationErr != nil {
+		var authErr *ReleaseAuthorizationError
+		temporary := true
+		reason := "authorization_unavailable"
+		if errors.As(authorizationErr, &authErr) {
+			temporary = authErr.Temporary
+			if authErr.Reason != "" {
+				reason = authErr.Reason
 			}
-			status := DeliveryStatusAuthorizationBlocked
-			if temporary {
-				status = DeliveryStatusAuthorizationDeferred
-			}
-			result = DeliveryResult{
-				EntryID: entry.ID, MemberDID: entry.MemberDID, Recipient: entry.To.Email,
-				Status: status, Error: reason,
-			}
-		} else {
-			result = q.deliverFunc(deliverCtx, entry, q.relayDomain)
+		}
+		status := DeliveryStatusAuthorizationBlocked
+		if temporary {
+			status = DeliveryStatusAuthorizationDeferred
+		}
+		result = DeliveryResult{
+			EntryID: entry.ID, MemberDID: entry.MemberDID, Recipient: entry.To.Email,
+			Status: status, Error: reason,
 		}
 	} else {
 		result = q.deliverFunc(deliverCtx, entry, q.relayDomain)
@@ -931,10 +976,9 @@ func (q *Queue) deliver(ctx context.Context, entry *QueueEntry) {
 	}
 }
 
-// deliverMessage is the production deliver path with default MX lookup
-// (net.DefaultResolver) and TCP dial to port 25. Kept as a thin wrapper
-// over deliverMessageWith for callers that don't need to inject seams
-// (forwarder.go, opmail.go).
+// deliverMessage uses the default MX lookup and guarded SMTP dialer without
+// a provider hold gate. Production delivery paths supply the shared gate
+// through deliverMessageWithProviderHolds.
 func deliverMessage(ctx context.Context, entry *QueueEntry, relayDomain string) DeliveryResult {
 	return deliverMessageWith(
 		ctx, entry, relayDomain,
@@ -984,8 +1028,20 @@ func deliverMessageWithProviderHolds(
 func deliverPDSMessageWith(ctx context.Context, entry *QueueEntry, relayDomain string,
 	lookupMX func(context.Context, string) ([]*net.MX, error),
 	dialMX func(context.Context, string) (net.Conn, error), holdGate ProviderHoldGate) DeliveryResult {
-	return deliverMessageWithPolicy(ctx, entry, lookupMX, holdGate, func(ctx context.Context, host string) (int, string, error) {
-		return deliverToMXWithDSN(ctx, host, entry.From, entry.To.Email, entry.Data, relayDomain, dialMX, entry.DSNNotify)
+	delivery := entry.PDSDomain
+	if delivery == nil {
+		delivery = &PDSDeliveryDomain{}
+		defer delivery.Close()
+	}
+	return deliverMessageWithPolicy(ctx, entry, func(ctx context.Context, domain string) ([]*net.MX, error) {
+		if !strings.EqualFold(delivery.domain, domain) || delivery.domain == "" {
+			delivery.Close()
+			delivery.records, delivery.lookupErr = lookupMX(ctx, domain)
+			delivery.domain = domain
+		}
+		return delivery.records, delivery.lookupErr
+	}, holdGate, func(ctx context.Context, host string) (int, string, error) {
+		return delivery.session.deliver(ctx, host, entry.From, entry.To.Email, entry.Data, relayDomain, dialMX, entry.DSNNotify, true)
 	})
 }
 
@@ -1008,6 +1064,7 @@ func deliverMessageWithPolicy(ctx context.Context, entry *QueueEntry,
 	mxRecords, err := lookupMX(ctx, domain)
 	if err != nil {
 		result.Status = "deferred"
+		result.retryStage = "mx_lookup"
 		result.Error = fmt.Sprintf("MX lookup failed: %v", err)
 		return result
 	}
@@ -1030,6 +1087,8 @@ func deliverMessageWithPolicy(ctx context.Context, entry *QueueEntry,
 	// Resolve the provider from MX ownership and consult the durable hold before
 	// ANY TCP connection. The lookup itself is safe/read-only; the policy's
 	// load-bearing guarantee is zero outbound SMTP while held.
+	var probeProvider string
+	var skippedMX bool
 	if holdGate != nil {
 		seen := make(map[string]struct{})
 		for _, mx := range mxRecords {
@@ -1058,6 +1117,7 @@ func deliverMessageWithPolicy(ctx context.Context, entry *QueueEntry,
 				return result
 			}
 			if probe {
+				probeProvider = provider
 				result.Provider = provider
 				result.ProviderReason = reason
 				result.ProviderProbeHoldID = holdID
@@ -1065,16 +1125,26 @@ func deliverMessageWithPolicy(ctx context.Context, entry *QueueEntry,
 					if err := holdGate.RecordProviderDeliveryProbeResult(context.Background(), holdID, result.Status, result.SMTPCode); err != nil {
 						log.Printf("delivery.provider_probe_result_error: hold_id=%d provider=%s error=%v", holdID, provider, err)
 					}
+					// Keep the message queued if a probe gets a permanent rejection
+					// after skipping an MX. Releasing the hold wakes the entry.
+					if skippedMX && (result.Status == "bounced" || result.Status == DeliveryStatusProviderBlocked) {
+						result.Status = DeliveryStatusProviderHeld
+						result.ProviderHoldID = holdID
+					}
 				}()
 				break
 			}
 		}
 	}
 
-	// Try each MX in preference order
+	// Try MXs in preference order. A probe's result must come from its provider.
 	var lastErr error
 	var lastCode int
 	for _, mx := range mxRecords {
+		if probeProvider != "" && providerForMXHost(mx.Host) != probeProvider {
+			skippedMX = true
+			continue
+		}
 		host := strings.TrimSuffix(mx.Host, ".")
 		code, tlsOutcome, err := deliverMX(ctx, host)
 		// Record the most recent attempt's TLS outcome ("" when the
@@ -1125,6 +1195,17 @@ func deliverMessageWithPolicy(ctx context.Context, entry *QueueEntry,
 	result.SMTPCode = lastCode
 	if lastErr != nil {
 		result.Error = lastErr.Error()
+		var op *net.OpError
+		switch {
+		case errors.As(lastErr, &op) && op.Op == "dial":
+			result.retryStage = "connect"
+		case result.TLSOutcome == tlsOutcomeHandshakeFailed:
+			result.retryStage = "starttls"
+		case result.TLSOutcome == "":
+			result.retryStage = "smtp_setup"
+		default:
+			result.retryStage = "smtp"
+		}
 	}
 	return result
 }
@@ -1208,14 +1289,36 @@ func deliverToMX(
 	relayDomain string,
 	dialMX func(ctx context.Context, mxHost string) (net.Conn, error),
 ) (int, string, error) {
-	return deliverToMXInternal(ctx, mxHost, from, to, data, relayDomain, dialMX, nil, false)
+	var session mxSession
+	defer session.close()
+	return session.deliver(ctx, mxHost, from, to, data, relayDomain, dialMX, nil, false)
 }
 
-func deliverToMXWithDSN(ctx context.Context, mxHost, from, to string, data []byte, relayDomain string, dialMX func(context.Context, string) (net.Conn, error), notify []string) (int, string, error) {
-	return deliverToMXInternal(ctx, mxHost, from, to, data, relayDomain, dialMX, notify, true)
+// PDSDeliveryDomain belongs to one sequential domain worker for a single send.
+type PDSDeliveryDomain struct {
+	domain    string
+	records   []*net.MX
+	lookupErr error
+	session   mxSession
 }
 
-func deliverToMXInternal(ctx context.Context, mxHost, from, to string, data []byte, relayDomain string, dialMX func(context.Context, string) (net.Conn, error), notify []string, pds bool) (int, string, error) {
+func (d *PDSDeliveryDomain) Close() { d.session.close() }
+
+type mxSession struct {
+	host       string
+	conn       net.Conn
+	client     *smtp.Client
+	tlsOutcome string
+}
+
+func (s *mxSession) close() {
+	if s.conn != nil {
+		_ = s.conn.Close()
+	}
+	*s = mxSession{}
+}
+
+func (s *mxSession) deliver(ctx context.Context, mxHost, from, to string, data []byte, relayDomain string, dialMX func(context.Context, string) (net.Conn, error), notify []string, pds bool) (code int, outcome string, err error) {
 	if len(notify) != 0 {
 		seen := map[string]bool{}
 		for _, value := range notify {
@@ -1229,14 +1332,26 @@ func deliverToMXInternal(ctx context.Context, mxHost, from, to string, data []by
 			return 0, "", errors.New("invalid recipient address")
 		}
 	}
-	conn, err := dialMX(ctx, mxHost)
-	if err != nil {
-		return 0, "", fmt.Errorf("connect to %s: %w", mxHost, err)
+	if err := ctx.Err(); err != nil {
+		return 0, "", err
 	}
-
-	defer conn.Close()
+	if s.host != mxHost {
+		s.close()
+	}
+	if s.conn == nil {
+		s.conn, err = dialMX(ctx, mxHost)
+		if err != nil {
+			return 0, "", fmt.Errorf("connect to %s: %w", mxHost, err)
+		}
+		s.host = mxHost
+	}
+	conn := s.conn
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	defer stop()
+	defer func() {
+		if !stop() || err != nil {
+			s.close()
+		}
+	}()
 	deadline := time.Now().Add(defaultDeliveryTimeout)
 	if requestDeadline, ok := ctx.Deadline(); ok && requestDeadline.Before(deadline) {
 		deadline = requestDeadline
@@ -1244,61 +1359,14 @@ func deliverToMXInternal(ctx context.Context, mxHost, from, to string, data []by
 	if err := conn.SetDeadline(deadline); err != nil {
 		return 0, "", fmt.Errorf("SMTP deadline: %w", err)
 	}
-	client, err := smtp.NewClient(conn, mxHost)
-	if err != nil {
-		conn.Close()
-		return 0, "", fmt.Errorf("smtp client %s: %w", mxHost, err)
-	}
-	defer client.Close()
-
-	// Send EHLO with our own domain, not the destination MX hostname.
-	// RFC 5321 §4.1.1.1 requires the EHLO argument to be the FQDN of the sender.
-	ehlo := relayDomain
-	if ehlo == "" {
-		ehlo = "localhost" // fallback for tests
-	}
-	if err := client.Hello(ehlo); err != nil {
-		return 0, "", fmt.Errorf("EHLO %s to %s: %w", ehlo, mxHost, err)
-	}
-
-	// Opportunistic STARTTLS (RFC 7435). InsecureSkipVerify is
-	// deliberate and load-bearing — see the function comment. The
-	// VerifyConnection callback re-runs the verification crypto/tls
-	// would have done and records the result, but always returns nil so
-	// an unverifiable cert (e.g. the 2026 DigiCert-G1-distrusted
-	// Microsoft MX chains) cannot poison the session.
-	tlsOutcome := tlsOutcomeNotOffered
-	if ok, _ := client.Extension("STARTTLS"); ok {
-		var verifyErr error
-		tlsConfig := &tls.Config{
-			ServerName:         mxHost,
-			MinVersion:         tls.VersionTLS12,
-			InsecureSkipVerify: true,
-			VerifyConnection: func(cs tls.ConnectionState) error {
-				verifyErr = verifyMXCert(cs, mxHost)
-				return nil // observability only — never fail the handshake
-			},
+	reused := s.client != nil
+	if !reused {
+		s.client, s.tlsOutcome, err = openSMTPClient(conn, mxHost, relayDomain)
+		if err != nil {
+			return 0, s.tlsOutcome, err
 		}
-		if err := client.StartTLS(tlsConfig); err != nil {
-			// The net/smtp client has already swapped the connection to
-			// the TLS wrapper: after a failed handshake the session is
-			// poisoned and any further command would just re-surface
-			// this error (the pre-#1659 "continue without TLS" branch
-			// was dead on arrival for exactly that reason). Return
-			// explicitly so the queue defers and retries.
-			log.Printf("delivery.attempt: mx=%s tls_used=false tls_error=%v", mxHost, err)
-			return 0, tlsOutcomeHandshakeFailed, fmt.Errorf("STARTTLS handshake with %s: %w", mxHost, err)
-		}
-		if verifyErr != nil {
-			tlsOutcome = tlsOutcomeUnverified
-			log.Printf("delivery.attempt: mx=%s tls_used=true tls_verified=false verify_error=%v", mxHost, verifyErr)
-		} else {
-			tlsOutcome = tlsOutcomeVerified
-			log.Printf("delivery.attempt: mx=%s tls_used=true tls_verified=true", mxHost)
-		}
-	} else {
-		log.Printf("delivery.attempt: mx=%s tls_used=false (not offered)", mxHost)
 	}
+	client, tlsOutcome := s.client, s.tlsOutcome
 
 	if pds {
 		headerEnd := bytes.Index(data, []byte("\r\n\r\n"))
@@ -1324,6 +1392,11 @@ func deliverToMXInternal(ctx context.Context, mxHost, from, to string, data []by
 
 	// MAIL FROM
 	if err := client.Mail(from); err != nil {
+		// An idle peer can close between transactions. No DATA has been sent.
+		if reused && smtpCode(err) == 0 && ctx.Err() == nil {
+			s.close()
+			return s.deliver(ctx, mxHost, from, to, data, relayDomain, dialMX, notify, pds)
+		}
 		return smtpCode(err), tlsOutcome, fmt.Errorf("MAIL FROM: %w", err)
 	}
 
@@ -1359,9 +1432,66 @@ func deliverToMXInternal(ctx context.Context, mxHost, from, to string, data []by
 		return smtpCode(err), tlsOutcome, fmt.Errorf("close data: %w", err)
 	}
 
-	// DATA 250 is acceptance; connection teardown cannot undo that result.
-	_ = client.Close()
+	// DATA 250 completes this transaction. The next recipient starts with MAIL.
 	return 250, tlsOutcome, nil
+}
+
+func openSMTPClient(conn net.Conn, mxHost, relayDomain string) (*smtp.Client, string, error) {
+	client, err := smtp.NewClient(conn, mxHost)
+	if err != nil {
+		return nil, "", fmt.Errorf("smtp client %s: %w", mxHost, err)
+	}
+
+	// Send EHLO with our own domain, not the destination MX hostname.
+	// RFC 5321 §4.1.1.1 requires the EHLO argument to be the FQDN of the sender.
+	ehlo := relayDomain
+	if ehlo == "" {
+		ehlo = "localhost" // fallback for tests
+	}
+	if err := client.Hello(ehlo); err != nil {
+		return nil, "", fmt.Errorf("EHLO %s to %s: %w", ehlo, mxHost, err)
+	}
+
+	// Opportunistic STARTTLS (RFC 7435). InsecureSkipVerify is
+	// deliberate and load-bearing — see the function comment. The
+	// VerifyConnection callback re-runs the verification crypto/tls
+	// would have done and records the result, but always returns nil so
+	// an unverifiable cert (e.g. the 2026 DigiCert-G1-distrusted
+	// Microsoft MX chains) cannot poison the session.
+	tlsOutcome := tlsOutcomeNotOffered
+	if ok, _ := client.Extension("STARTTLS"); ok {
+		var verifyErr error
+		tlsConfig := &tls.Config{
+			ServerName:         mxHost,
+			MinVersion:         tls.VersionTLS12,
+			InsecureSkipVerify: true,
+			VerifyConnection: func(cs tls.ConnectionState) error {
+				verifyErr = verifyMXCert(cs, mxHost)
+				return nil // observability only — never fail the handshake
+			},
+		}
+		if err := client.StartTLS(tlsConfig); err != nil {
+			// The net/smtp client has already swapped the connection to
+			// the TLS wrapper: after a failed handshake the session is
+			// poisoned and any further command would just re-surface
+			// this error (the pre-#1659 "continue without TLS" branch
+			// was dead on arrival for exactly that reason). Return
+			// explicitly so the queue defers and retries.
+			log.Printf("delivery.attempt: mx=%s tls_used=false tls_error=%v", mxHost, err)
+			return nil, tlsOutcomeHandshakeFailed, fmt.Errorf("STARTTLS handshake with %s: %w", mxHost, err)
+		}
+		if verifyErr != nil {
+			tlsOutcome = tlsOutcomeUnverified
+			log.Printf("delivery.attempt: mx=%s tls_used=true tls_verified=false verify_error=%v", mxHost, verifyErr)
+		} else {
+			tlsOutcome = tlsOutcomeVerified
+			log.Printf("delivery.attempt: mx=%s tls_used=true tls_verified=true", mxHost)
+		}
+	} else {
+		log.Printf("delivery.attempt: mx=%s tls_used=false (not offered)", mxHost)
+	}
+
+	return client, tlsOutcome, nil
 }
 
 func hasNonASCII(data []byte) bool {

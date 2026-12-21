@@ -490,21 +490,18 @@ const (
 	SentinelAlertStatusResolved = "resolved"
 )
 
-// ResolveAllActiveSentinelAlertsForMember marks every active alert for
-// a member as resolved. Called when the engine de-escalates a sender
-// all the way to green — at that point any lingering alert rows
-// describe behaviour the engine no longer considers anomalous, so they
-// should clear from the admin alert list.
+// ResolveActiveSentinelTierAlerts resolves alerts tied to a member's
+// tier when the sender returns to green.
 //
 // Returns the number of rows touched.
-func (s *Store) ResolveAllActiveSentinelAlertsForMember(ctx context.Context, did string, now time.Time) (int64, error) {
+func (s *Store) ResolveActiveSentinelTierAlerts(ctx context.Context, did string, now time.Time) (int64, error) {
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE sentinel_alerts SET resolved_at = ?
-		WHERE member_did = ? AND resolved_at = ''`,
-		formatTime(now), did)
+		WHERE member_did = ? AND resolved_at = '' AND rule_name <> ?`,
+		formatTime(now), did, SentinelRuleTransactionalBypass)
 	if err != nil {
 		_ = s.recordIfBusy("update", err)
-		return 0, fmt.Errorf("resolve all sentinel alerts: %w", err)
+		return 0, fmt.Errorf("resolve sentinel tier alerts: %w", err)
 	}
 	n, _ := res.RowsAffected()
 	return n, nil
@@ -527,16 +524,14 @@ func (s *Store) ResolveSentinelAlertsForMember(ctx context.Context, did, ruleNam
 	return n, nil
 }
 
-// CountActiveSentinelAlertsForMemberSince reports the number of
-// currently-active alerts created for a member at or after the given
-// time. Used at rotation to decide whether the just-completed window
-// produced any fires (clean_windows increment vs reset).
-func (s *Store) CountActiveSentinelAlertsForMemberSince(ctx context.Context, did string, since time.Time) (int64, error) {
+// CountActiveSentinelTierAlertsSince counts unresolved alerts that contribute
+// to the member's tier. Rotation uses the count to track clean windows.
+func (s *Store) CountActiveSentinelTierAlertsSince(ctx context.Context, did string, since time.Time) (int64, error) {
 	var n int64
 	err := s.db.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM sentinel_alerts
-		WHERE member_did = ? AND resolved_at = '' AND created_at >= ?`,
-		did, formatTime(since)).Scan(&n)
+		WHERE member_did = ? AND resolved_at = '' AND created_at >= ? AND rule_name <> ?`,
+		did, formatTime(since), SentinelRuleTransactionalBypass).Scan(&n)
 	if err != nil {
 		return 0, fmt.Errorf("count active sentinel alerts: %w", err)
 	}
@@ -650,30 +645,7 @@ func (s *Store) InsertSentinelOverride(ctx context.Context, o *SentinelOverride,
 	return newID, nil
 }
 
-// GetSentinelOverride returns one override row by ID, or
-// ErrSentinelOverrideNotFound if no row matches. Used by the admin
-// handler to surface the just-inserted row in the POST response.
-func (s *Store) GetSentinelOverride(ctx context.Context, id int64) (*SentinelOverride, error) {
-	row := s.db.QueryRowContext(ctx, `
-		SELECT id, member_did, override_type, threshold_mult, reason, created_by, created_at, expires_at
-		FROM sentinel_overrides WHERE id = ?`, id)
-	o := &SentinelOverride{}
-	var createdAt, expiresAt string
-	err := row.Scan(&o.ID, &o.MemberDID, &o.OverrideType, &o.ThresholdMult,
-		&o.Reason, &o.CreatedBy, &createdAt, &expiresAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrSentinelOverrideNotFound
-	}
-	if err != nil {
-		return nil, fmt.Errorf("get sentinel override: %w", err)
-	}
-	o.CreatedAt = parseTime(createdAt)
-	o.ExpiresAt = parseTime(expiresAt)
-	return o, nil
-}
-
-// ErrSentinelOverrideNotFound is returned by GetSentinelOverride when
-// no row matches the requested ID.
+// ErrSentinelOverrideNotFound identifies a missing override in the store wire protocol.
 var ErrSentinelOverrideNotFound = errors.New("sentinel override not found")
 
 // CountActiveSentinelOverridesByType returns the number of currently

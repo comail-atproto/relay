@@ -10,6 +10,24 @@ import (
 	"time"
 )
 
+func TestDomainRevocationAllowsPreviousWriter(t *testing.T) {
+	s := testStore(t)
+	ctx := t.Context()
+	att := &Attestation{DID: "did:plc:member", Domain: "example.com", DKIMSelectors: []string{"oldr", "olde"}}
+	if err := s.RevokeDomain(ctx, att.DID, att.Domain, "old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpsertAttestation(ctx, att); !errors.Is(err, ErrDomainRevoked) {
+		t.Fatalf("current writer returned %v, want ErrDomainRevoked", err)
+	}
+	// The previous binary writes without consulting revoked_domain_selectors.
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO attestations (did, domain, dkim_selectors, created_at)
+		VALUES (?, ?, '["oldr","olde"]', '') ON CONFLICT(did, domain) DO UPDATE SET dkim_selectors = excluded.dkim_selectors`,
+		att.DID, att.Domain); err != nil {
+		t.Fatalf("previous writer failed after revocation: %v", err)
+	}
+}
+
 // Revocation must block every ingest path at the database boundary, including
 // a write racing with the earlier Go revocation check.
 func TestMarkRevoked_BlocksUpsertAttestation(t *testing.T) {

@@ -176,6 +176,33 @@ func TestMemberSendingSafetyFallsBackToAuthoritativeProvider(t *testing.T) {
 	}
 }
 
+func TestMemberSendingSafetyContentSprayAndComplaint(t *testing.T) {
+	for _, label := range []string{"content_spray_extreme", "complaint_received"} {
+		for _, class := range []string{relaystore.AccountClassStandard, relaystore.AccountClassEnterprise} {
+			t.Run(label+"/"+class, func(t *testing.T) {
+				api, store := testAdminAPI(t)
+				const did = "did:plc:spraystatus"
+				enrollWithAPIKey(t, store, did, "spray.example")
+				if _, err := relaystoretest.SetMemberAccountClassAudited(t.Context(), store, did, class, "test-operator", "test", "test traffic policy"); err != nil {
+					t.Fatal(err)
+				}
+				api.SetSafetyPolicyProvider(fakeSafetyPolicyProvider{policy: &relay.LabelPolicy{
+					ContentSpraySuspended: label == "content_spray_extreme", ComplaintReceived: label == "complaint_received",
+					SuspendReason: "same-content-spray safety rule", HourlyLimitMultiplier: 1,
+				}})
+				got := api.MemberSendingSafety(t.Context(), did)
+				wantAllowed := label == "complaint_received" || class == relaystore.AccountClassEnterprise
+				if got == nil || got.SendingAllowed != wantAllowed {
+					t.Fatalf("safety = %+v, want sending allowed=%v", got, wantAllowed)
+				}
+				if label == "content_spray_extreme" && (got.ReasonCode != "osprey_content_spray_extreme" || got.Reason == "" || strings.Contains(got.Reason, "recipient domains")) {
+					t.Fatalf("content spray status has the wrong reason: %+v", got)
+				}
+			})
+		}
+	}
+}
+
 func TestMemberSendingSafetyUnavailableIsNeverGreen(t *testing.T) {
 	api, store := testAdminAPI(t)
 	did := "did:plc:unavailableaaaaaaaaaaaaa"
@@ -197,4 +224,66 @@ func TestMemberSendingSafetyNilSafe(t *testing.T) {
 	if got := adminAPI.MemberSendingSafety(context.Background(), ""); got != nil {
 		t.Fatalf("empty DID MemberSendingSafety = %+v, want nil", got)
 	}
+}
+
+func TestMemberSendingSafetyMultiBlockExpiry(t *testing.T) {
+	t.Run("finite_plus_permanent_reports_no_deadline", func(t *testing.T) {
+		api, store := testAdminAPI(t)
+		const did = "did:plc:multiblockstd00000000000"
+		enrollWithAPIKey(t, store, did, "multiblock.example")
+		api.SetSafetyPolicyProvider(fakeSafetyPolicyProvider{policy: &relay.LabelPolicy{
+			Suspended:             true,
+			DomainSpraySuspended:  true,
+			HourlyLimitMultiplier: 1,
+			LabelDetails: map[string]relay.OspreyLabelDetail{
+				"auto_suspended":         {StartedAt: "2026-01-01T00:00:00Z", ExpiresAt: "2026-01-02T01:00:00Z", RecoveryMode: "automatic_retry"},
+				"domain_spray_suspended": {StartedAt: "2026-01-01T02:00:00Z"},
+			},
+		}})
+		got := api.MemberSendingSafety(t.Context(), did)
+		if got == nil || got.ExpiresAt != "" || got.RecoveryMode != "operator_review" {
+			t.Fatalf("got = %+v, want empty ExpiresAt and operator_review when a permanent block is also active", got)
+		}
+	})
+
+	t.Run("all_finite_reports_latest_deadline", func(t *testing.T) {
+		api, store := testAdminAPI(t)
+		const did = "did:plc:multiblockfin00000000000"
+		enrollWithAPIKey(t, store, did, "multifinite.example")
+		api.SetSafetyPolicyProvider(fakeSafetyPolicyProvider{policy: &relay.LabelPolicy{
+			Suspended:             true,
+			ContentSpraySuspended: true,
+			HourlyLimitMultiplier: 1,
+			LabelDetails: map[string]relay.OspreyLabelDetail{
+				"auto_suspended":        {StartedAt: "2026-01-01T00:00:00Z", ExpiresAt: "2026-01-02T01:00:00Z", RecoveryMode: "automatic_retry"},
+				"content_spray_extreme": {StartedAt: "2026-01-01T03:00:00Z", ExpiresAt: "2026-01-05T00:00:00Z", RecoveryMode: "automatic_retry"},
+			},
+		}})
+		got := api.MemberSendingSafety(t.Context(), did)
+		if got == nil || got.ExpiresAt != "2026-01-05T00:00:00Z" || got.RecoveryMode != "automatic_retry" {
+			t.Fatalf("got = %+v, want latest ExpiresAt 2026-01-05T00:00:00Z and automatic_retry", got)
+		}
+	})
+
+	t.Run("enterprise_exempt_permanent_spray_keeps_finite_auto_suspend_deadline", func(t *testing.T) {
+		api, store := testAdminAPI(t)
+		const did = "did:plc:multiblockent00000000000"
+		enrollWithAPIKey(t, store, did, "multient.example")
+		if _, err := relaystoretest.SetMemberAccountClassAudited(t.Context(), store, did, relaystore.AccountClassEnterprise, "test-operator", "test", "enterprise"); err != nil {
+			t.Fatal(err)
+		}
+		api.SetSafetyPolicyProvider(fakeSafetyPolicyProvider{policy: &relay.LabelPolicy{
+			Suspended:             true,
+			DomainSpraySuspended:  true,
+			HourlyLimitMultiplier: 1,
+			LabelDetails: map[string]relay.OspreyLabelDetail{
+				"auto_suspended":         {StartedAt: "2026-01-01T00:00:00Z", ExpiresAt: "2026-01-02T01:00:00Z", RecoveryMode: "automatic_retry"},
+				"domain_spray_suspended": {StartedAt: "2026-01-01T02:00:00Z"},
+			},
+		}})
+		got := api.MemberSendingSafety(t.Context(), did)
+		if got == nil || got.ExpiresAt != "2026-01-02T01:00:00Z" || got.RecoveryMode != "automatic_retry" {
+			t.Fatalf("got = %+v, want finite auto_suspended ExpiresAt when enterprise exempts domain spray", got)
+		}
+	})
 }

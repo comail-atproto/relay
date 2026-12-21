@@ -123,7 +123,7 @@ func TestReconcile_ObservesTimeToVerifiedOnTransition(t *testing.T) {
 
 	// Make the verified row due again and re-run: a drift re-check must NOT
 	// re-observe time-to-verified (still 1 sample).
-	if err := s.UpdateVerificationState(ctx, att.DID, att.Domain, store.VerificationState{
+	if err := s.UpdateVerificationState(ctx, att, store.VerificationState{
 		Status:      "verified",
 		NextCheckAt: time.Time{}, // due now
 	}); err != nil {

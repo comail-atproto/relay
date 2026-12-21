@@ -9,6 +9,8 @@ func pdsDeliveryOutcome(recipient string, result relay.DeliveryResult) pdsOutcom
 	case "sent":
 		if result.SMTPCode >= 200 && result.SMTPCode < 300 {
 			outcome.Status, outcome.SMTPCode = "accepted", result.SMTPCode
+		} else if result.SMTPCode == 0 && result.LocalReceipt != "" {
+			outcome.Status, outcome.Receipt = "accepted", result.LocalReceipt
 		}
 	case "bounced", relay.DeliveryStatusUndeliverable, relay.DeliveryStatusProviderBlocked:
 		if result.SMTPCode >= 500 && result.SMTPCode < 600 {

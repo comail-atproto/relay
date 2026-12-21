@@ -9,7 +9,7 @@ import (
 
 func TestGoSafeRunsFunction(t *testing.T) {
 	done := make(chan struct{})
-	GoSafe("worker", func() { close(done) })
+	GoSafeWithRecorder("worker", func() { close(done) }, nil)
 	select {
 	case <-done:
 	case <-time.After(time.Second):

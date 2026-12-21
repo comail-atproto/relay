@@ -331,7 +331,7 @@ func (m *Manager) ProcessAttestation(ctx context.Context, att *store.Attestation
 		st.FailureKind = outcome.FailureKind()
 		st.LastError = reason
 	}
-	if err := m.store.UpdateVerificationState(ctx, att.DID, att.Domain, st); err != nil {
+	if err := m.store.UpdateVerificationState(ctx, att, st); err != nil {
 		return outcome, reason, err
 	}
 
@@ -412,7 +412,7 @@ func (m *Manager) ReconcileLabels(ctx context.Context, did string) error {
 // reconcileLabelsLocked is the unlocked core of ReconcileLabels. The caller
 // MUST hold the per-DID lock (via lockDID) for the DID being reconciled.
 func (m *Manager) reconcileLabelsLocked(ctx context.Context, did string) error {
-	return m.reconcileLabelsModeLocked(ctx, did, false)
+	return m.reconcileLabelsModeLocked(ctx, did, reconcileAll)
 }
 
 // ReconcileReputation changes only clean-sender. Both existing authorization
@@ -426,10 +426,50 @@ func (m *Manager) ReconcileReputation(ctx context.Context, did string) error {
 		return fmt.Errorf("reputation subject busy; retry next sweep")
 	}
 	defer shard.Unlock()
-	return m.reconcileLabelsModeLocked(ctx, did, true)
+	return m.reconcileLabelsModeLocked(ctx, did, reconcileReputation)
 }
 
-func (m *Manager) reconcileLabelsModeLocked(ctx context.Context, did string, reputationOnly bool) error {
+// RevokeDomain withdraws only labels that lost their supporting domain. A
+// different selector identifies a new enrollment, including during a late retry.
+func (m *Manager) RevokeDomain(ctx context.Context, did, domain, selector string) error {
+	unlock := m.lockDID(did)
+	defer unlock()
+	if err := m.store.RevokeDomain(ctx, did, domain, selector); err != nil {
+		return err
+	}
+	return m.reconcileLabelsModeLocked(ctx, did, reconcileRemovedDomain)
+}
+
+// RemoveAttestation handles a record deletion observed through Jetstream.
+func (m *Manager) RemoveAttestation(ctx context.Context, did, rkey string) error {
+	unlock := m.lockDID(did)
+	defer unlock()
+	if err := m.store.DeleteAttestationByRKey(ctx, did, rkey); err != nil {
+		return err
+	}
+	return m.reconcileLabelsModeLocked(ctx, did, reconcileRemovedDomain)
+}
+
+// RemoveCheckedAttestation applies a PDS deletion to the enrollment that was checked.
+func (m *Manager) RemoveCheckedAttestation(ctx context.Context, att *store.Attestation) error {
+	unlock := m.lockDID(att.DID)
+	defer unlock()
+	deleted, err := m.store.DeleteCheckedAttestation(ctx, att)
+	if err != nil || !deleted {
+		return err
+	}
+	return m.reconcileLabelsModeLocked(ctx, att.DID, reconcileRemovedDomain)
+}
+
+type reconcileMode int
+
+const (
+	reconcileAll reconcileMode = iota
+	reconcileReputation
+	reconcileRemovedDomain
+)
+
+func (m *Manager) reconcileLabelsModeLocked(ctx context.Context, did string, mode reconcileMode) error {
 	// Revoked DIDs require an empty label set even if stale attestations remain.
 	// The insert trigger blocks new records; this check also prevents existing
 	// records from supporting new labels and negates any active labels.
@@ -467,7 +507,7 @@ func (m *Manager) reconcileLabelsModeLocked(ctx context.Context, did string, rep
 		activeVals[l.Val] = true
 	}
 
-	if reputationOnly && (!activeVals["relay-member"] || !activeVals["verified-mail-operator"]) {
+	if mode == reconcileReputation && (!activeVals["relay-member"] || !activeVals["verified-mail-operator"]) {
 		wantRelay = false
 	}
 	desired := map[string]bool{}
@@ -476,7 +516,9 @@ func (m *Manager) reconcileLabelsModeLocked(ctx context.Context, did string, rep
 	}
 	if wantRelay {
 		desired["relay-member"] = true
-		if m.reputation != nil {
+		if mode == reconcileRemovedDomain {
+			desired["clean-sender"] = activeVals["clean-sender"]
+		} else if m.reputation != nil {
 			since := time.Now().Add(-30 * 24 * time.Hour)
 			rep, err := m.reputation.SenderReputation(ctx, did, since)
 			if err != nil {
@@ -501,10 +543,10 @@ func (m *Manager) reconcileLabelsModeLocked(ctx context.Context, did string, rep
 
 	// Create missing labels
 	for val := range desired {
-		if reputationOnly && val != "clean-sender" {
+		if mode == reconcileReputation && val != "clean-sender" {
 			continue
 		}
-		if activeVals[val] {
+		if mode == reconcileRemovedDomain || activeVals[val] {
 			continue
 		}
 		if reason, ok := m.limiter.Allow(did); !ok {
@@ -522,7 +564,10 @@ func (m *Manager) reconcileLabelsModeLocked(ctx context.Context, did string, rep
 
 	// Negate labels that are no longer desired
 	for _, l := range active {
-		if reputationOnly && l.Val != "clean-sender" {
+		if mode == reconcileReputation && l.Val != "clean-sender" {
+			continue
+		}
+		if mode == reconcileRemovedDomain && l.Val != "verified-mail-operator" && l.Val != "relay-member" && l.Val != "clean-sender" {
 			continue
 		}
 		if desired[l.Val] {

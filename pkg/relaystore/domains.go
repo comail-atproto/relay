@@ -56,6 +56,9 @@ func (s *Store) getMemberDomain(ctx context.Context, accounts, relay sqlReader, 
 
 // GetOwnedMemberDomainSelector reads only the current selector for a domain
 // owned by did. Callers do not need access to the domain's private DKIM keys.
+// It reads the accounts row on purpose: callers use a missing row as the
+// "not enrolled in Builders" signal, even when Relay mail state (including
+// an inbox-only or just-rotated keypair) already exists for the domain.
 func (s *Store) GetOwnedMemberDomainSelector(ctx context.Context, did, domain string) (string, error) {
 	var selector string
 	err := s.accountsDB.QueryRowContext(ctx,
@@ -65,6 +68,25 @@ func (s *Store) GetOwnedMemberDomainSelector(ctx context.Context, did, domain st
 		return "", err
 	}
 	return selector, nil
+}
+
+// GetOwnedMemberDomainSigningKeys reads the active keys for the enrollment
+// that the SMTP session authenticated against.
+func (s *Store) GetOwnedMemberDomainSigningKeys(ctx context.Context, did, domain, ownershipID string) (DomainSigningKeys, error) {
+	var enrolledSelector string
+	if err := s.accountsDB.QueryRowContext(ctx, `SELECT dkim_selector FROM member_domains
+		WHERE did = ? AND domain = ? AND ownership_id = ? AND deletion_operation_id = ''`, did, domain, ownershipID).Scan(&enrolledSelector); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return DomainSigningKeys{}, ErrDomainNotFound
+		}
+		return DomainSigningKeys{}, err
+	}
+	keys, err := s.readDomainSigningKeys(ctx, s.db, domain, `SELECT selector, dkim_rsa_privkey, dkim_ed_privkey
+		FROM domain_mail_state WHERE domain = ? AND member_did = ? AND ownership_id = ?`, domain, did, ownershipID)
+	if keys.Selector == "" {
+		keys.Selector = enrolledSelector
+	}
+	return keys, err
 }
 
 func (s *Store) ListMemberDomains(ctx context.Context, did string) ([]MemberDomain, error) {
@@ -90,9 +112,8 @@ func (s *Store) readMemberDomains(ctx context.Context, accounts, relay sqlReader
 	for rows.Next() {
 		var d MemberDomain
 		var createdAt, keyRegeneratedAt string
-		var ownershipID string
 		fields := []any{&d.Domain, &d.DID, &d.APIKeyHash, &d.DKIMSelector, &d.ForwardTo, &d.ContactEmail, &d.AttestationRkey, &createdAt, &keyRegeneratedAt, &d.HourlyLimitOverride, &d.DailyLimitOverride}
-		fields = append(fields, &ownershipID)
+		fields = append(fields, &d.OwnershipID)
 		if err := rows.Scan(fields...); err != nil {
 			return nil, fmt.Errorf("scan member domain: %w", err)
 		}
@@ -100,13 +121,13 @@ func (s *Store) readMemberDomains(ctx context.Context, accounts, relay sqlReader
 		d.KeyRegeneratedAt = parseTime(keyRegeneratedAt)
 		domains = append(domains, d)
 		names = append(names, d.Domain)
-		ownershipIDs = append(ownershipIDs, ownershipID)
+		ownershipIDs = append(ownershipIDs, d.OwnershipID)
 	}
 	if err := rows.Err(); err != nil || len(domains) == 0 {
 		return domains, err
 	}
 
-	mail, err := queryDomainMailState(ctx, relay, "ds.dkim_rsa_privkey, ds.dkim_ed_privkey, "+domainMailColumns,
+	mail, err := queryDomainMailState(ctx, relay, "ds.dkim_rsa_privkey, ds.dkim_ed_privkey, "+domainMailColumns+", COALESCE(ds.selector, '')",
 		domains[0].DID, names, ownershipIDs)
 	if err != nil {
 		return nil, err
@@ -114,9 +135,14 @@ func (s *Store) readMemberDomains(ctx context.Context, accounts, relay sqlReader
 	defer mail.Close()
 	for i := 0; mail.Next(); i++ {
 		d := &domains[i]
-		var lastUsedAt, warmStartAt string
-		if err := mail.Scan(&d.DKIMRSAPriv, &d.DKIMEdPriv, &lastUsedAt, &d.WarmingPhase, &warmStartAt, &d.WarmingOverride); err != nil {
+		var lastUsedAt, warmStartAt, mailSelector string
+		if err := mail.Scan(&d.DKIMRSAPriv, &d.DKIMEdPriv, &lastUsedAt, &d.WarmingPhase, &warmStartAt, &d.WarmingOverride, &mailSelector); err != nil {
 			return nil, err
+		}
+		// An activated DKIM rotation updates only Relay mail state; the
+		// accounts selector remains the enrollment-time value.
+		if mailSelector != "" {
+			d.DKIMSelector = mailSelector
 		}
 		d.LastUsedAt = parseTime(lastUsedAt)
 		d.WarmStartAt = parseTime(warmStartAt)
@@ -275,10 +301,29 @@ func (s *Store) IsWarmupEligible(ctx context.Context, domain string) (bool, erro
 	return v != 0, nil
 }
 
-// UnpauseDomain clears pause metadata and notifies only when previously
-// paused. The notifier shares the transaction and may roll it back.
-// Callers authorize domain access; unknown domains return an error.
+// ErrDomainPauseChanged requires the operator to reload the pause before retrying.
+var ErrDomainPauseChanged = errors.New("domain owner or pause changed")
+
+// UnpauseDomain clears pause metadata and notifies only when previously paused.
 func (s *Store) UnpauseDomain(ctx context.Context, domain string) error {
+	return s.unpauseDomain(ctx, domain, nil)
+}
+
+type domainPauseReview struct {
+	did, previousReason, actor, reason string
+	pausedAt                           time.Time
+}
+
+// UnpauseDomainAudited clears the reviewed pause and writes its audit row atomically.
+func (s *Store) UnpauseDomainAudited(ctx context.Context, did, domain string, pausedAt time.Time, previousReason, actor, reason string) error {
+	reason = strings.TrimSpace(reason)
+	if did == "" || domain == "" || pausedAt.IsZero() || actor == "" || reason == "" || len(reason) > 2000 {
+		return fmt.Errorf("unpause requires an owner, current pause, actor and reason")
+	}
+	return s.unpauseDomain(ctx, domain, &domainPauseReview{did, previousReason, actor, reason, pausedAt})
+}
+
+func (s *Store) unpauseDomain(ctx context.Context, domain string, review *domainPauseReview) error {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 
@@ -288,35 +333,41 @@ func (s *Store) UnpauseDomain(ctx context.Context, domain string) error {
 	}
 	defer tx.Rollback()
 
-	var did, previousPausedAt, previousReason string
+	var did, previousPausedAt, previousReason, ownershipID string
 	if err := tx.QueryRowContext(ctx,
-		`SELECT member_did, paused_at, pause_reason FROM domain_mail_state WHERE domain = ?`, domain,
-	).Scan(&did, &previousPausedAt, &previousReason); err != nil {
+		`SELECT member_did, paused_at, pause_reason, ownership_id FROM domain_mail_state WHERE domain = ?`, domain,
+	).Scan(&did, &previousPausedAt, &previousReason, &ownershipID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
+			if review != nil {
+				return ErrDomainPauseChanged
+			}
 			return fmt.Errorf("domain %q not registered", domain)
 		}
 		return fmt.Errorf("read domain before unpause: %w", err)
 	}
-	res, err := tx.ExecContext(ctx,
-		`UPDATE domain_mail_state SET paused_at = '', pause_reason = '' WHERE domain = ?`,
-		domain,
-	)
-	if err != nil {
+	if review != nil {
+		if review.did != did || previousPausedAt != formatTime(review.pausedAt) || previousReason != review.previousReason {
+			return ErrDomainPauseChanged
+		}
+		var currentOwner bool
+		if err := s.accountsDB.QueryRowContext(ctx, `SELECT EXISTS (
+			SELECT 1 FROM member_domains WHERE did = ? AND domain = ? AND ownership_id = ?
+			AND deletion_operation_id = '')`, did, domain, ownershipID).Scan(&currentOwner); err != nil {
+			return fmt.Errorf("check domain owner before unpause: %w", err)
+		}
+		if !currentOwner {
+			return ErrDomainPauseChanged
+		}
+		if err := recordOperatorAction(ctx, tx, review.actor, "atproto", "domain.unpause", domain, review.reason, formatTime(time.Now().UTC())); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE domain_mail_state SET paused_at = '', pause_reason = '' WHERE domain = ?`, domain); err != nil {
 		return fmt.Errorf("unpause domain: %w", err)
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("unpause domain rows: %w", err)
-	}
-	if n == 0 {
-		return fmt.Errorf("domain %q not registered", domain)
 	}
 	if s.memberStateNotifier != nil && previousPausedAt != "" {
 		if err := s.memberStateNotifier.NotifyDomainPauseTransition(ctx, tx, DomainPauseTransition{
-			MemberDID: did,
-			Domain:    domain,
-			Paused:    false,
-			Reason:    previousReason,
+			MemberDID: did, Domain: domain, Paused: false, Reason: previousReason,
 		}); err != nil {
 			return fmt.Errorf("%w: domain unpause: %w", ErrMemberStateNotification, err)
 		}

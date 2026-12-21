@@ -3,13 +3,17 @@
 package main
 
 import (
+	"context"
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/emersion/go-smtp"
 
+	"github.com/comail-atproto/comail-relay/pkg/relay"
 	"github.com/comail-atproto/comail-relay/pkg/relaystore"
+	"github.com/comail-atproto/comail-relay/pkg/sentinel"
 )
 
 // Consent applies to untagged mail even without an unsubscribe handler.
@@ -44,9 +48,28 @@ func TestAcceptWithOutcomes_UntaggedMailIsSuppressionChecked(t *testing.T) {
 	}
 }
 
-// An unsubscribe must not block later user-initiated login messages.
-func TestAcceptWithOutcomes_TransactionalStillBypassesSuppression(t *testing.T) {
+func TestAcceptWithOutcomes_TransactionalSuppressionBypass(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		failEnqueue  bool
+		wantBypasses int64
+	}{
+		{"queued", false, 1},
+		{"spool write failed", true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testTransactionalSuppressionBypass(t, tc.failEnqueue, tc.wantBypasses)
+		})
+	}
+}
+
+func testTransactionalSuppressionBypass(t *testing.T, failEnqueue bool, wantBypasses int64) {
+	t.Helper()
 	rig := newSendAPITestRig(t).withPipeline(t)
+	rig.h.sentinel = sentinel.New(rig.store, sentinel.Config{Enabled: true}, nil)
+	if failEnqueue {
+		rig.h.queue.SetSpool(relay.NewSpool(filepath.Join(t.TempDir(), "missing")))
+	}
 
 	mwd, err := rig.h.Lookup(t.Context(), rig.did)
 	if err != nil {
@@ -68,7 +91,63 @@ func TestAcceptWithOutcomes_TransactionalStillBypassesSuppression(t *testing.T) 
 	if len(outcomes) != 1 {
 		t.Fatalf("outcomes = %d, want 1", len(outcomes))
 	}
+	if err := outcomes[0].Err; failEnqueue {
+		if err == nil || !strings.Contains(err.Error(), "spool write") {
+			t.Fatalf("recipient error = %v, want spool write error", err)
+		}
+	} else if err != nil {
+		t.Fatalf("recipient error = %v, want acceptance", err)
+	}
+	profile, err := rig.store.GetSentinelProfile(t.Context(), rig.did)
+	if err != nil {
+		t.Fatalf("GetSentinelProfile: %v", err)
+	}
+	if profile.WindowSuppressionBypasses != wantBypasses || profile.WindowSends != 1 {
+		t.Errorf("window has %d bypasses and %d attempted sends, want %d and 1",
+			profile.WindowSuppressionBypasses, profile.WindowSends, wantBypasses)
+	}
+}
 
+func TestPDSSubmissionCountsOnlyAcceptedTransactionalBypasses(t *testing.T) {
+	rig := newSendAPITestRig(t).withPipeline(t)
+	rig.h.sentinel = sentinel.New(rig.store, sentinel.Config{Enabled: true}, nil)
+	member := lookupAuthMember(t, rig)
+	recipients := []string{"blocked@example.test", "deferred@example.test", "sent@example.test", "sent@other.example"}
+	for _, recipient := range recipients {
+		if err := rig.store.InsertSuppression(t.Context(), rig.did, recipient, relaystore.SuppressionSourceUnsubscribePost); err != nil {
+			t.Fatal(err)
+		}
+	}
+	q := relay.NewQueue(nil, relay.QueueConfig{
+		ReleaseAuthorizer: func(_ context.Context, entry *relay.QueueEntry) error {
+			switch entry.To.Email {
+			case recipients[0]:
+				return &relay.ReleaseAuthorizationError{Reason: "domain_control_invalid"}
+			case recipients[1]:
+				return &relay.ReleaseAuthorizationError{Temporary: true, Reason: "domain_control_unavailable"}
+			default:
+				return nil
+			}
+		},
+	})
+	deliver := func(ctx context.Context, entry *relay.QueueEntry) relay.DeliveryResult {
+		return q.DeliverInboxLocalPDS(ctx, entry, func(_ context.Context, entry *relay.QueueEntry) (relay.DeliveryResult, bool) {
+			if entry.To.Email == recipients[0] || entry.To.Email == recipients[1] {
+				t.Errorf("recipient %q reached delivery without authorization", entry.To.Email)
+			}
+			return relay.DeliveryResult{Status: "sent"}, true
+		})
+	}
+	msg := "X-Atmos-Category: mfa-otp\r\n" + minimalRFC5322(rig.domain)
+	results, err := rig.h.acceptPDSWithOutcomes(t.Context(), member, "alice@"+rig.domain, recipients, []byte(msg), deliver)
+	if err != nil || len(results) != 4 || results[0].Status != relay.DeliveryStatusAuthorizationBlocked ||
+		results[1].Status != relay.DeliveryStatusAuthorizationDeferred || results[2].Status != "sent" || results[3].Status != "sent" {
+		t.Fatalf("results = %+v, %v, want blocked, deferred and two sent", results, err)
+	}
+	profile, err := rig.store.GetSentinelProfile(t.Context(), rig.did)
+	if err != nil || profile.WindowSuppressionBypasses != 2 || profile.WindowSends != 4 {
+		t.Fatalf("profile = %+v, %v, want two bypasses and four attempted sends", profile, err)
+	}
 }
 
 func TestAcceptWithOutcomes_TransactionalCannotBypassComplaintSuppression(t *testing.T) {

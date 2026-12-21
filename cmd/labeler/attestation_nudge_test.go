@@ -2,9 +2,8 @@
 
 package main
 
-// A Jetstream update must mark even a verified attestation pending and due now
-// (next_check_at='') so reconciliation retries it regardless of the inline
-// verification outcome.
+// A Jetstream update makes even a verified attestation due now so reconciliation
+// can retry after an inline failure.
 
 import (
 	"context"
@@ -68,7 +67,11 @@ func TestHandleAttestation_UpdateResetsRowToDue(t *testing.T) {
 		t.Fatalf("handleAttestation (create): %v", err)
 	}
 	future := time.Now().UTC().Add(6 * time.Hour)
-	if err := st.UpdateVerificationState(ctx, did, domain, store.VerificationState{
+	att, err := st.GetAttestation(ctx, did, domain)
+	if err != nil || att == nil {
+		t.Fatalf("get after create: %+v, %v", att, err)
+	}
+	if err := st.UpdateVerificationState(ctx, att, store.VerificationState{
 		Status:      "verified",
 		NextCheckAt: future,
 	}); err != nil {

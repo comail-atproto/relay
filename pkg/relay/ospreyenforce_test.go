@@ -88,6 +88,62 @@ func TestOspreyEnforcerAuthoritativePolicyBypassesFreshCacheAndFailsClosed(t *te
 	}
 }
 
+func TestOspreyEnforcerHealthCancellationDoesNotInterruptSubmission(t *testing.T) {
+	healthStarted := make(chan struct{})
+	submitStarted := make(chan struct{})
+	finishSubmit := make(chan struct{})
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 1 {
+			close(healthStarted)
+			<-r.Context().Done()
+			return
+		}
+		close(submitStarted)
+		select {
+		case <-finishSubmit:
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = w.Write([]byte(`{"labels":{}}`))
+	}))
+	defer srv.Close()
+	e := NewOspreyEnforcer(srv.URL, srv.Client())
+	const did = "did:plc:health"
+	healthCtx, cancelHealth := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancelHealth()
+	healthErr := make(chan error, 1)
+	go func() {
+		_, err := e.GetPolicyForHealth(healthCtx, did)
+		healthErr <- err
+	}()
+	select {
+	case <-healthStarted:
+	case <-healthCtx.Done():
+		t.Fatal("health lookup never reached Osprey")
+	}
+	submitErr := make(chan error, 1)
+	submitCtx, cancelSubmit := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancelSubmit()
+	go func() {
+		_, err := e.GetPolicyAuthoritative(submitCtx, did)
+		submitErr <- err
+	}()
+	select {
+	case <-submitStarted:
+	case <-submitCtx.Done():
+		t.Fatal("submission waited for the health lookup")
+	}
+	cancelHealth()
+	if err := <-healthErr; !errors.Is(err, context.Canceled) {
+		t.Fatalf("health policy check = %v, want cancellation", err)
+	}
+	close(finishSubmit)
+	if err := <-submitErr; err != nil {
+		t.Fatalf("submission policy check: %v", err)
+	}
+}
+
 func TestOspreyEnforcerProjectsMutationAgainstCompleteCachedPolicy(t *testing.T) {
 	e := NewOspreyEnforcer("http://unused.example", nil)
 	did := "did:plc:compositepolicy"
@@ -940,6 +996,36 @@ func TestPolicyFromLabels_DomainSpraySuspensionIsPrecise(t *testing.T) {
 	}
 	if p.SuspendReason == "" {
 		t.Error("domain spray policy must provide an operator-facing reason")
+	}
+}
+
+func TestPolicyFromLabels_ContentSprayOnlyExemptsEnterprise(t *testing.T) {
+	for _, class := range []string{"", relaystore.AccountClassStandard, "unknown", relaystore.AccountClassEnterprise} {
+		t.Run(class, func(t *testing.T) {
+			p := policyFromLabels(map[string]struct{}{"content_spray_extreme": {}})
+			if got, want := PolicyBlocksAccount(p, class), class != relaystore.AccountClassEnterprise; got != want {
+				t.Errorf("PolicyBlocksAccount = %v, want %v; policy=%+v", got, want, p)
+			}
+			if p.Suspended || !p.ContentSpraySuspended || p.SuspendReason == "" {
+				t.Errorf("content spray must have a distinct block and operator reason: %+v", p)
+			}
+		})
+	}
+	p := policyFromLabels(map[string]struct{}{"content_spray_extreme": {}, "auto_suspended": {}})
+	if !PolicyBlocksAccount(p, relaystore.AccountClassEnterprise) {
+		t.Fatal("enterprise exemption bypassed generic suspension")
+	}
+}
+
+func TestPolicyFromLabels_ComplaintDoesNotBlockBuilders(t *testing.T) {
+	p := policyFromLabels(map[string]struct{}{"complaint_received": {}})
+	if !p.ComplaintReceived {
+		t.Fatal("complaint label must be represented in the Inbox policy")
+	}
+	for _, class := range []string{relaystore.AccountClassStandard, relaystore.AccountClassEnterprise} {
+		if PolicyBlocksAccount(p, class) {
+			t.Errorf("complaint blocked Builders class %q: %+v", class, p)
+		}
 	}
 }
 

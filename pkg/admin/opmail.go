@@ -59,10 +59,6 @@ func (a *API) SetAlertNtfy(topicURL, token string) {
 	a.alertNtfyToken = token
 }
 
-func (a *API) TestPageEnabled() bool {
-	return a.alertNtfyTopicURL != "" && a.alertNtfyToken != ""
-}
-
 // FireTestPage sends a high-priority alert synchronously and returns the result
 // for the dashboard. Missing configuration returns an error.
 func (a *API) FireTestPage(ctx context.Context) (string, error) {

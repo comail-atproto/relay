@@ -3,10 +3,12 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,6 +22,7 @@ import (
 
 	"github.com/comail-atproto/comail-relay/pkg/admin"
 	"github.com/comail-atproto/comail-relay/pkg/featureflags"
+	"github.com/comail-atproto/comail-relay/pkg/relay"
 	"github.com/comail-atproto/comail-relay/pkg/relaystore"
 )
 
@@ -315,5 +318,116 @@ func TestOperatorBounceReportingAuthority_SessionAndRole(t *testing.T) {
 	}
 	if err := wire.Call(ctx, "GetBounceReporting", input, &result); !errors.Is(err, appcontrol.ErrForbidden) {
 		t.Fatalf("revoked viewer retained access: %v", err)
+	}
+}
+
+func TestMemberBounceReporting_PersistentPreferencesKeepLegacyRolloutUnchanged(t *testing.T) {
+	service, rig := reportingServiceFixture(t)
+	service.features[featureflags.ApplicationBouncePreferences] = true
+	featureflags.Init(service.features)
+	applyOverridesNow(service.overridesPath)
+	ctx := t.Context()
+
+	state, err := service.SetBounceReporting(ctx, rig.did, true)
+	if err != nil || !state.OptedIn || !state.Enabled {
+		t.Fatalf("enable = %+v, %v", state, err)
+	}
+	override, err := service.ownerControl()
+	if err != nil || override == nil || len(override.DIDs) != 0 {
+		t.Fatalf("account preference changed the legacy allowlist: %+v, %v", override, err)
+	}
+
+	rig.withPipeline(t)
+	response := sendWithKey(rig, rig.apiKey, validBody(rig))
+	var sent sendResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &sent); err != nil || response.Code != 200 || len(sent.Accepted) != 1 {
+		t.Fatalf("send with account reporting: %d %s", response.Code, response.Body.String())
+	}
+	id := sent.Accepted[0].MessageID
+	if err := rig.store.UpdateMessageStatusWithBounce(ctx, id, relaystore.MsgBounced, 550, "5.1.1", "recipient unavailable"); err != nil {
+		t.Fatal(err)
+	}
+	reports, err := rig.store.PendingApplicationBounces(ctx, 50)
+	if err != nil || len(reports) != 1 || reports[0].MessageRowID != id || reports[0].PreferenceRevision == 0 {
+		t.Fatalf("new send did not capture the account preference: %+v, %v", reports, err)
+	}
+
+	service = newMemberBounceReporting(rig.store, filepath.Dir(service.overridesPath), service.features)
+	state, err = service.GetBounceReporting(ctx, rig.did)
+	if err != nil || !state.OptedIn || !state.Enabled {
+		t.Fatalf("read saved preference from a new service = %+v, %v", state, err)
+	}
+	service.features[featureflags.ApplicationBounces] = false
+	featureflags.Init(service.features)
+	applyOverridesNow(service.overridesPath)
+	state, err = service.GetBounceReporting(ctx, rig.did)
+	if err != nil || state.Enabled || state.CanManage || !state.CanDisable {
+		t.Fatalf("operator override = %+v, %v", state, err)
+	}
+	state, err = service.SetBounceReporting(ctx, rig.did, false)
+	if err != nil || state.OptedIn || state.Enabled {
+		t.Fatalf("opt out after operator override = %+v, %v", state, err)
+	}
+}
+
+func TestMemberBounceReporting_OptOutWaitsForApplicationBouncePost(t *testing.T) {
+	for _, mode := range []string{"saved preference", "legacy rollout"} {
+		t.Run(mode, func(t *testing.T) {
+			service, rig := reportingServiceFixture(t)
+			if mode == "saved preference" {
+				service.features[featureflags.ApplicationBouncePreferences] = true
+				featureflags.Init(service.features)
+				applyOverridesNow(service.overridesPath)
+			}
+			ctx := t.Context()
+			if _, err := service.SetBounceReporting(ctx, rig.did, true); err != nil {
+				t.Fatal(err)
+			}
+			route, found, err := rig.store.ResolveInboundRoute(ctx, "replies", rig.domain)
+			if err != nil || !found {
+				t.Fatalf("resolve report route: found=%t, err=%v", found, err)
+			}
+			id, err := rig.store.InsertMessageWithBounceRoute(ctx, &relaystore.Message{
+				MemberDID: rig.did, FromAddr: "replies@" + rig.domain, ToAddr: "failed@example.test",
+				MessageID: "<pending@" + rig.domain + ">", Status: relaystore.MsgQueued, CreatedAt: time.Now().UTC(),
+			}, route.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := rig.store.UpdateMessageStatusWithBounce(ctx, id, relaystore.MsgBounced, 550, "5.1.1", "recipient unavailable"); err != nil {
+				t.Fatal(err)
+			}
+
+			optOut := make(chan error, 1)
+			client := &http.Client{Transport: stubRoundTripper{fn: func(req *http.Request) *http.Response {
+				defer req.Body.Close()
+				// The transport has the request but has not sent it yet.
+				ctx, cancel := context.WithTimeout(req.Context(), 250*time.Millisecond)
+				defer cancel()
+				_, err := service.SetBounceReporting(ctx, rig.did, false)
+				optOut <- err
+				return &http.Response{StatusCode: http.StatusOK, Request: req}
+			}}}
+			worker := relay.NewInboundWebhookWorker(relay.InboundWebhookWorkerConfig{Store: rig.store, HTTPClient: client})
+			workerCtx, stop := context.WithCancel(ctx)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				worker.Run(workerCtx)
+			}()
+			defer func() { stop(); <-done }()
+			select {
+			case err := <-optOut:
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("opt out before the POST finished: %v, want deadline exceeded", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("worker did not start the POST")
+			}
+			state, err := service.SetBounceReporting(ctx, rig.did, false)
+			if err != nil || state.OptedIn || state.Enabled {
+				t.Fatalf("opt out after the POST: %+v, %v", state, err)
+			}
+		})
 	}
 }

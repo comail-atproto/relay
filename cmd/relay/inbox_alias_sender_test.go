@@ -302,6 +302,15 @@ func sendInboxPDS(t *testing.T, rig *sendAPITestRig, actor, mailbox, sender stri
 
 func sendInboxPDSAttempt(t *testing.T, rig *sendAPITestRig, actor, mailbox, sender string, attempt uint32) (string, string) {
 	t.Helper()
+	rec, host, sent := submitInboxPDSAttempt(t, rig, actor, mailbox, sender, attempt)
+	if rec.Code != http.StatusOK || host.writes != 1 || len(host.last) != 1 {
+		t.Fatalf("status=%d body=%s host=%+v", rec.Code, rec.Body.String(), host)
+	}
+	return host.last[0].Status, sent
+}
+
+func submitInboxPDSAttempt(t *testing.T, rig *sendAPITestRig, actor, mailbox, sender string, attempt uint32) (*httptest.ResponseRecorder, *fakePDSAttemptHost, string) {
+	t.Helper()
 	key := rig.withServiceAuth(t)
 	rig.h.pdsInboxIssuer = xrpcTestAppDID
 	operation := "op-" + strings.NewReplacer("@", "-", ".", "-").Replace(sender)
@@ -325,10 +334,7 @@ func sendInboxPDSAttempt(t *testing.T, rig *sendAPITestRig, actor, mailbox, send
 	req.Header.Set("X-Comail-Inbox-Mailbox", mailbox)
 	rec := httptest.NewRecorder()
 	rig.h.HandlePDSSubmission(rec, req)
-	if rec.Code != http.StatusOK || host.writes != 1 || len(host.last) != 1 {
-		t.Fatalf("status=%d body=%s host=%+v", rec.Code, rec.Body.String(), host)
-	}
-	return host.last[0].Status, capture.String()
+	return rec, host, capture.String()
 }
 
 func TestPDSInboxAliasSenders(t *testing.T) {
@@ -472,5 +478,89 @@ func TestInboxReleaseAllowsOnlyAuthorizedAliasDomains(t *testing.T) {
 	}
 	if result := q.DeliverInboxAliasPDS(t.Context(), entry(aliasTestDomain)); result.Status != relay.DeliveryStatusAuthorizationBlocked {
 		t.Fatalf("suspended Inbox sender released an alias: %s", result.Status)
+	}
+}
+
+type pdsResolveHook struct {
+	*fakePDSAttemptHost
+	onResolve func()
+}
+
+func (h pdsResolveHook) resolve(ctx context.Context, did string) (pdsTarget, error) {
+	h.onResolve()
+	return h.fakePDSAttemptHost.resolve(ctx, did)
+}
+
+func TestInboxSendingPauseStopsBeforeThePDSClaim(t *testing.T) {
+	const mailbox = "carol@comail.at"
+	const alias = "member@" + aliasTestDomain
+	for _, tc := range []struct {
+		name, holdDID, sender, declared string
+		wantStatus                      int
+		wantClaims                      int
+		holdAtResolve, wantSMTP         bool
+	}{
+		{"shared mailbox", "", mailbox, mailbox, http.StatusServiceUnavailable, 0, false, false},
+		{"older Inbox with unknown sender", "", mailbox, "", http.StatusServiceUnavailable, 0, false, false},
+		{"hold during target resolution", "", mailbox, mailbox, http.StatusServiceUnavailable, 0, true, false},
+		{"custom alias stays available", "", alias, alias, http.StatusOK, 1, false, true},
+		{"header cannot override the durable sender", "", mailbox, alias, http.StatusOK, 1, false, false},
+		{"paused account cannot send through alias", aliasTestActor, alias, alias, http.StatusServiceUnavailable, 0, false, false},
+		{"other account can still send", "did:plc:dddddddddddddddddddddddd", mailbox, mailbox, http.StatusOK, 1, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rig := newInboxAliasRig(t)
+			rig.h.inboxAliasSenders, _ = startInboxAliasAuthority(t, decideAlias("allow"))
+			ctx := t.Context()
+			hold := func() {
+				if _, err := rig.store.SetInboxSendingPause(ctx, tc.holdDID, true, "synthetic operation", "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			const operation = "pause-test"
+			host := &fakePDSAttemptHost{
+				state: pdsState{Intent: pdsIntent{OperationID: operation, Sender: tc.sender}},
+				raw:   []byte("Message-ID: <pause-test@example.test>\r\n" + strings.Replace(minimalRFC5322("x"), "alice@x", tc.sender, 1)),
+			}
+			if tc.holdAtResolve {
+				rig.h.pdsHost = pdsResolveHook{fakePDSAttemptHost: host, onResolve: hold}
+			} else {
+				hold()
+				rig.h.pdsHost = host
+			}
+			capture := &pdsSMTPCapture{}
+			rig.h.queue = relay.NewQueue(nil, relay.QueueConfig{
+				RelayDomain:       "relay.example.test",
+				ReleaseAuthorizer: rig.h.releaseAuthorizer(authoritativeMemberSafetyPolicyCheck(rig.h.accounts, rig.h.ospreyEnforcer)),
+				LookupMX:          func(context.Context, string) ([]*net.MX, error) { return []*net.MX{{Host: "mx.example.test"}}, nil },
+				DialMX:            capture.dial,
+			})
+			key := rig.withServiceAuth(t)
+			rig.h.pdsInboxIssuer = xrpcTestAppDID
+			claims := xrpcClaims("pds-pause")
+			claims["lxm"] = pdsSubmissionMethod
+			attempt := 5
+			if tc.wantClaims != 0 {
+				attempt = 1
+			}
+			body := fmt.Sprintf(`{"actorDid":%q,"operationId":%q,"requestDigest":"digest","targetDigest":%q,"attempt":%d,"recipients":["bob@example.test"]}`, aliasTestActor, operation, pdsTargetDigest(pdsTarget{RepoDID: aliasTestActor}), attempt)
+			req := httptest.NewRequest(http.MethodPost, "/internal/pds-submission", strings.NewReader(body)).WithContext(ctx)
+			req.Header.Set("Authorization", "Bearer "+mintXRPCToken(t, key, claims))
+			req.Header.Set("X-Comail-Inbox-Mailbox", mailbox)
+			if tc.declared != "" {
+				req.Header.Set("X-Comail-Inbox-Sender", tc.declared)
+			}
+			rec := httptest.NewRecorder()
+			rig.h.HandlePDSSubmission(rec, req)
+			if rec.Code != tc.wantStatus || host.claims != tc.wantClaims || host.writes != tc.wantClaims {
+				t.Fatalf("status=%d claims=%d writes=%d body=%s", rec.Code, host.claims, host.writes, rec.Body.String())
+			}
+			if sent := capture.String() != ""; sent != tc.wantSMTP {
+				t.Fatalf("SMTP was called=%t, status=%d", sent, rec.Code)
+			}
+			if tc.wantStatus == http.StatusServiceUnavailable && rec.Header().Get("X-Comail-Inbox-Sending-Paused") != "true" {
+				t.Fatal("Inbox could not distinguish the planned hold")
+			}
+		})
 	}
 }

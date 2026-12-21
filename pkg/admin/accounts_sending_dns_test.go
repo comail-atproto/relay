@@ -100,7 +100,7 @@ func TestAccountsSendingDNS(t *testing.T) {
 		{"spf", domain, "v=spf1 ip4:192.0.2.10 -all"},
 		{"dkim", "currentr._domainkey.mail.example", keys.RSADNSRecord()},
 		{"dkim", "currente._domainkey.mail.example", keys.EdDNSRecord()},
-		{"dmarc", "_dmarc.mail.example", buildDMARCValue("report@example.test")},
+		{"dmarc", "_dmarc.mail.example", "v=DMARC1; p=reject; adkim=r; aspf=r; rua=mailto:report@example.test,mailto:postmaster@atmos.email"},
 	}
 	if result.Domain != domain || result.Status != "available" || !reflect.DeepEqual(result.Records, want) {
 		t.Fatal("response differs from the domain's public signing keys and sender policy")

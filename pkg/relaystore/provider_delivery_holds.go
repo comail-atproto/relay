@@ -161,6 +161,17 @@ func (s *Store) RecordProviderPolicyBlock(ctx context.Context, provider, reason 
 // An armed single-message probe is consumed exactly once. Otherwise the
 // prevention counter is incremented as part of the same transaction.
 func (s *Store) CheckProviderDeliveryHold(ctx context.Context, provider string) (holdID int64, held, probe bool, reason string, err error) {
+	return s.checkProviderDeliveryHold(ctx, provider, true)
+}
+
+// CheckProviderDeliveryHoldWithoutProbe checks an active hold without using
+// its single-message probe allowance.
+func (s *Store) CheckProviderDeliveryHoldWithoutProbe(ctx context.Context, provider string) (bool, error) {
+	_, held, _, _, err := s.checkProviderDeliveryHold(ctx, provider, false)
+	return held, err
+}
+
+func (s *Store) checkProviderDeliveryHold(ctx context.Context, provider string, allowProbe bool) (holdID int64, held, probe bool, reason string, err error) {
 	provider, err = normalizeProviderDeliveryHold(provider)
 	if err != nil {
 		return 0, false, false, "", err
@@ -187,7 +198,7 @@ func (s *Store) CheckProviderDeliveryHold(ctx context.Context, provider string) 
 		return 0, false, false, "", fmt.Errorf("read active provider delivery hold: %w", err)
 	}
 	now := formatTime(time.Now().UTC())
-	if allowance > 0 {
+	if allowProbe && allowance > 0 {
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE provider_delivery_holds
 			SET probe_allowance = 0, last_probe_at = ?, last_probe_status = 'in_progress',

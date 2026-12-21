@@ -179,6 +179,10 @@ func (a *API) handleAccountMember(w http.ResponseWriter, r *http.Request) {
 		a.serveMemberEvents(w, r, did)
 		return
 	}
+	if did, ok := strings.CutSuffix(rest, "/complaints"); ok && did != "" {
+		relay.ServeMemberComplaints(w, r, a.store, a.accounts, did, relay.APIKeyMatch{AllDomains: true})
+		return
+	}
 	if idx := strings.LastIndex(rest, "/bounces"); idx > 0 && rest[idx:] == "/bounces" {
 		did := rest[:idx]
 		a.serveBounces(w, r, did)
@@ -334,6 +338,16 @@ func (a *API) handleAccountDomain(w http.ResponseWriter, r *http.Request) {
 	if stateDomain, ok := strings.CutSuffix(domain, "/console-state"); ok && a.isBuildersRequest(r) {
 		a.serveConsoleDomainState(w, r, stateDomain)
 		return
+	}
+	if rotationDomain, ok := strings.CutSuffix(domain, "/dkim-rotation"); ok && a.isBuildersRequest(r) {
+		a.serveOwnerDKIMRotation(w, r, rotationDomain, "")
+		return
+	}
+	for _, action := range []string{"stage", "activate", "rollback", "retire"} {
+		if rotationDomain, ok := strings.CutSuffix(domain, "/dkim-rotation/"+action); ok && a.isBuildersRequest(r) {
+			a.serveOwnerDKIMRotation(w, r, rotationDomain, action)
+			return
+		}
 	}
 	if domain == "" {
 		http.Error(w, "domain required", http.StatusBadRequest)

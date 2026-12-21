@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"github.com/emersion/go-smtp"
+
+	"github.com/comail-atproto/comail-relay/pkg/relaystore"
 )
 
 func TestClassifySendError(t *testing.T) {
@@ -37,6 +39,8 @@ func TestClassifySendError(t *testing.T) {
 			submissionGateAllRecipientsSuppressed, 550, smtp.EnhancedCode{5, 7, 1},
 			"All recipients have unsubscribed",
 		), http.StatusUnprocessableEntity, "ALL_RECIPIENTS_SUPPRESSED"},
+		{"credit_budget_unavailable", relaystore.ErrCreditBudgetUnavailable, http.StatusServiceUnavailable, "TEMPORARILY_UNAVAILABLE"},
+		{"insufficient_credits", relaystore.ErrInsufficientCredits, http.StatusPaymentRequired, "INSUFFICIENT_CREDITS"},
 		{"generic_stays_500", errors.New("some unexpected store failure"), http.StatusInternalServerError, "INTERNAL_ERROR"},
 	}
 	for _, tc := range cases {

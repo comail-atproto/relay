@@ -12,11 +12,10 @@
 #  - Bounce data lags (minutes). Complaint data is near real-time —
 #    user clicks "spam", provider mails us within the hour.
 #  - A single member's bad habits poison the shared IP reputation
-#    for every other member. Fast auto-suspend protects the commons.
+#    for every other member. Relay holds hosted Inbox sending to protect them.
 #
-# Thresholds are intentionally strict. If they turn out to be too tight
-# we'll see appeals and can loosen them; if they're too loose we'll see
-# deliverability drop for other members before we ever notice.
+# The complaint label holds hosted Inbox sending until an operator reviews
+# and clears it in Osprey. Builders sending remains observe-only.
 
 Import(rules=['models/relay.sml'])
 

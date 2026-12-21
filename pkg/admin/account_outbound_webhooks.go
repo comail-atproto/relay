@@ -79,8 +79,14 @@ func (a *API) authorizeWebhookSenderKey(r *http.Request) bool {
 		equalizeBcryptTiming(key)
 		return false
 	}
-	_, matched, err := a.matchMemberAPIKey(r.Context(), did, domains, key)
+	match, matched, err := a.matchMemberAPIKey(r.Context(), did, domains, key)
 	if err != nil || !matched {
+		return false
+	}
+	// Webhook endpoints and delivery history belong to the whole account,
+	// not to one sending domain, so a domain-scoped key cannot manage them.
+	// Its PermitsDomain scope has nothing to bind to here.
+	if !match.AllDomains {
 		return false
 	}
 	ctx := context.WithValue(r.Context(), buildersWebhookOwnerContextKey{}, did)
@@ -98,9 +104,6 @@ func ServeMemberWebhooks(w http.ResponseWriter, r *http.Request, store MemberWeb
 		handler.handleAPIWebhooksDetail(w, r)
 	}
 }
-
-// Limit list errors to 200 runes; delivery detail retains the full error.
-const deliveryLastErrorMaxLen = 200
 
 // WebhookDeliveriesResponse omits payloads and returns newest-first metadata.
 // HasMore indicates a full page, without a separate count query.
@@ -533,18 +536,8 @@ func endpointDTO(e *relaystore.WebhookEndpoint, includeSecret bool) WebhookEndpo
 // deliveryDTOList omits the payload and truncates the error for list responses.
 func deliveryDTOList(d *relaystore.WebhookDelivery) WebhookDeliveryDTO {
 	out := deliveryDTO(d, false)
-	out.LastError = truncateError(out.LastError)
+	out.LastError = webhooks.TruncateDeliveryError(out.LastError)
 	return out
-}
-
-// truncateError caps the output at 200 runes, including the ellipsis.
-// Rune-based slicing preserves multibyte characters.
-func truncateError(err string) string {
-	r := []rune(err)
-	if len(r) <= deliveryLastErrorMaxLen {
-		return err
-	}
-	return string(r[:deliveryLastErrorMaxLen-1]) + "…"
 }
 
 func deliveryDTO(d *relaystore.WebhookDelivery, includePayload bool) WebhookDeliveryDTO {

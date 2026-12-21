@@ -55,7 +55,19 @@ func createFixture(path, schema string) (*sql.DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := db.Exec(schema); err != nil {
+	// Commit the fixture schema once instead of syncing each statement to disk.
+	tx, err := db.Begin()
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(schema); err != nil {
+		_ = tx.Rollback()
+		_ = db.Close()
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
 		_ = db.Close()
 		return nil, err
 	}

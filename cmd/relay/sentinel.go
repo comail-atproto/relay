@@ -90,6 +90,9 @@ func thresholdsFromConfig(t SentinelThresholdsConfig) sentinel.Thresholds {
 		ListWashingYellow:          t.ListWashingYellow,
 		ListWashingOrange:          t.ListWashingOrange,
 		ListWashingRed:             t.ListWashingRed,
+		TransactionalBypassYellow:  t.TransactionalBypassYellow,
+		TransactionalBypassOrange:  t.TransactionalBypassOrange,
+		TransactionalBypassRed:     t.TransactionalBypassRed,
 	}
 	return out
 }

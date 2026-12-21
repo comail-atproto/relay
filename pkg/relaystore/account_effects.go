@@ -12,6 +12,8 @@ import (
 
 var ErrAccountHandoffConflict = errors.New("account handoff no longer current")
 
+const accountActivationEffect = `kind='member.status' AND current_status='active'`
+
 type AccountEffect struct {
 	ID             int64  `json:"effect_id"`
 	DID            string `json:"did"`
@@ -142,6 +144,7 @@ func (s *Store) applyPendingAccountEffects(ctx context.Context, tx *sql.Tx, acco
 }
 
 func (s *Store) applyAccountEffect(ctx context.Context, tx *sql.Tx, accounts rowQuerier, e AccountEffect) error {
+	var status, statusChangedAt string
 	switch e.Kind {
 	case "domain.verified":
 		var current bool
@@ -178,12 +181,25 @@ func (s *Store) applyAccountEffect(ctx context.Context, tx *sql.Tx, accounts row
 		if err := s.notifyMemberStatusEffect(ctx, tx, e.DID, previous, current, e.Reason, e.ID); err != nil {
 			return err
 		}
+		if e.PreviousStatus != e.CurrentStatus {
+			status, statusChangedAt = e.CurrentStatus, e.OccurredAt
+		}
 	default:
 		return fmt.Errorf("unknown account effect kind")
 	}
-	_, err := tx.ExecContext(ctx, `INSERT INTO member_mail_state (member_did,last_account_effect_id,mail_updated_at) VALUES (?,?,?)
+	// Accounts removes effects after acknowledgement. If an older Relay advanced
+	// the cursor, a later effect without a status change cannot restore the date.
+	_, err := tx.ExecContext(ctx, `INSERT INTO member_mail_state
+		(member_did,last_account_effect_id,mail_updated_at,account_status,account_status_changed_at,account_status_checked_effect_id)
+		VALUES (?,?,?,?,?,?)
 		ON CONFLICT(member_did) DO UPDATE SET last_account_effect_id=excluded.last_account_effect_id,
-		mail_updated_at=MAX(mail_updated_at,excluded.mail_updated_at)`, e.DID, e.ID, e.OccurredAt)
+		mail_updated_at=MAX(mail_updated_at,excluded.mail_updated_at),
+		account_status=CASE WHEN excluded.account_status<>'' THEN excluded.account_status
+			WHEN account_status_checked_effect_id=last_account_effect_id THEN account_status ELSE '' END,
+		account_status_changed_at=CASE WHEN excluded.account_status<>'' THEN excluded.account_status_changed_at
+			WHEN account_status_checked_effect_id=last_account_effect_id THEN account_status_changed_at ELSE '' END,
+		account_status_checked_effect_id=excluded.account_status_checked_effect_id`,
+		e.DID, e.ID, e.OccurredAt, status, statusChangedAt, e.ID)
 	return err
 }
 
@@ -195,7 +211,7 @@ func (s *Store) readEffectiveMemberMailState(ctx context.Context, accounts, rela
 	}
 	var cleared bool
 	err = accounts.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM account_effects
-		WHERE did=? AND id>? AND kind='member.status' AND current_status='active')`, did, mail.lastEffect).Scan(&cleared)
+		WHERE did=? AND id>? AND `+accountActivationEffect+`)`, did, mail.lastEffect).Scan(&cleared)
 	if cleared {
 		mail.holdReason = sql.NullString{}
 	}

@@ -33,6 +33,10 @@ const (
 // Both producer and guarded reader evaluate it live per DID. Default off.
 const ApplicationBounces = "application_bounces"
 
+// ApplicationBouncePreferences opens preference writes after all sending and
+// rollback releases can enforce the stored choices.
+const ApplicationBouncePreferences = "application_bounce_preferences"
+
 // MarqueDNSOperations keeps DNS mutations limited to explicitly invited DIDs.
 const MarqueDNSOperations = "marque_dns_operations"
 
@@ -250,6 +254,13 @@ var Registry = []Flag{
 		Key:         ApplicationBounces,
 		EnvVar:      EnvPrefix + "APPLICATION_BOUNCES",
 		Description: "Return delivery-status reports to member-owned application routes; off by default and evaluated per DID with ownership and route validation.",
+		Binaries:    []Binary{BinaryRelay},
+		Dynamic:     true,
+	},
+	{
+		Key:         ApplicationBouncePreferences,
+		EnvVar:      EnvPrefix + "APPLICATION_BOUNCE_PREFERENCES",
+		Description: "Allow account-level bounce reporting preferences after current and rollback workers support them.",
 		Binaries:    []Binary{BinaryRelay},
 		Dynamic:     true,
 	},

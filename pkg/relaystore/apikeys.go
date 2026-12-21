@@ -138,20 +138,6 @@ func (s *Store) UpdateAPIKeyLastUsed(ctx context.Context, id string) error {
 	return tx.Commit()
 }
 
-// CountActiveAPIKeysForDomain counts active keys scoped to the given domain
-// for did. All-domains keys are excluded when domain is nonempty.
-func (s *Store) CountActiveAPIKeysForDomain(ctx context.Context, did, domain string) (int, error) {
-	var n int
-	err := s.accountsDB.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM api_keys WHERE member_did = ? AND scope_domain = ? AND revoked_at = ''`,
-		did, domain,
-	).Scan(&n)
-	if err != nil {
-		return 0, fmt.Errorf("count active api keys for domain: %w", err)
-	}
-	return n, nil
-}
-
 func NewAPIKeyID() (string, error) {
 	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {

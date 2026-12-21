@@ -159,7 +159,8 @@ func (s *Store) ListAliasesByMember(ctx context.Context, did string) ([]Alias, e
 
 // ResolveAlias folds address case and tries a live exact alias, then a live
 // catch-all on the same domain. Revoked and disabled exact rows do not block
-// catch-all fallback. If both lookups miss, it returns (zero Alias, false, nil)
+// catch-all fallback. In address-rule mode an exact webhook also takes
+// priority over a wildcard email alias. A miss returns (zero Alias, false, nil)
 // without revealing inactive rows. The inbound caller checks that the resolved
 // owner remains active and owns the receiving domain.
 func (s *Store) ResolveAlias(ctx context.Context, localpart, domain string) (Alias, bool, error) {
@@ -173,8 +174,16 @@ func (s *Store) ResolveAlias(ctx context.Context, localpart, domain string) (Ali
 	row := s.accountsDB.QueryRowContext(ctx,
 		`SELECT `+aliasColumns+` FROM email_aliases
 		 WHERE alias_localpart IN (?, ?) AND alias_domain = ? AND enabled = 1 AND revoked_at IS NULL
+		 AND (alias_localpart = ? OR NOT EXISTS (
+		     SELECT 1 FROM inbound_routes r
+		     JOIN member_domains d ON d.domain = r.match_domain AND d.did = r.owner_did
+		     JOIN domain_inbound_modes m ON m.domain = d.domain
+		     WHERE r.match_domain = alias_domain AND r.match_localpart = ?
+		       AND r.enabled = 1 AND r.revoked_at = ''
+		       AND m.effective_mode = 'forward_all' AND d.forward_to = ''
+		 ))
 		 ORDER BY alias_localpart = ? DESC LIMIT 1`,
-		localpart, CatchAllLocalpart, domain, localpart,
+		localpart, CatchAllLocalpart, domain, localpart, localpart, localpart,
 	)
 	a, err := scanAlias(row)
 	if errors.Is(err, sql.ErrNoRows) {

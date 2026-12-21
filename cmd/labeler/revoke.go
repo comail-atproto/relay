@@ -46,6 +46,21 @@ func (rv *revoker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "valid did parameter required", http.StatusBadRequest)
 		return
 	}
+	if r.URL.Path == "/admin/revoke-domain" {
+		domain, selector := strings.ToLower(r.URL.Query().Get("domain")), r.URL.Query().Get("selector")
+		if err := label.ValidateAttestation(did, domain, []string{selector}); err != nil {
+			http.Error(w, "valid domain and signing selector required", http.StatusBadRequest)
+			return
+		}
+		if err := rv.manager.RevokeDomain(r.Context(), did, domain, selector); err != nil {
+			log.Printf("domain label revocation failed: %v", err)
+			http.Error(w, "domain revocation incomplete", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]bool{"revoked": true})
+		return
+	}
 	reason := r.URL.Query().Get("reason")
 	if reason == "" {
 		reason = "admin_revoke"

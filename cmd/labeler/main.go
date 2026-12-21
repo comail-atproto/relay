@@ -11,7 +11,6 @@ import (
 	"io"
 	"log"
 	"log/slog"
-	"net"
 	"net/http"
 	neturl "net/url"
 	"os"
@@ -79,6 +78,12 @@ func main() {
 		os.Exit(1)
 	}
 
+	network, err := newLabelerNetwork(cfg)
+	if err != nil {
+		slog.Error("configure labeler network", "err", err)
+		os.Exit(1)
+	}
+
 	if err := os.MkdirAll(cfg.StateDir, 0700); err != nil {
 		slog.Error("create state dir", "err", err)
 		os.Exit(1)
@@ -99,10 +104,8 @@ func main() {
 	}
 	log.Printf("labeler DID: %s", signer.DID())
 
-	resolver := net.DefaultResolver
-	dnsVerifier := dns.NewVerifier(resolver)
-	handleResolver := &plcHandleResolver{client: &http.Client{Timeout: 10 * time.Second}}
-	domainVerifier := domain.NewVerifier(handleResolver, resolver)
+	dnsVerifier := dns.NewVerifier(network.dns)
+	domainVerifier := domain.NewVerifier(network.handles, network.dns)
 
 	mgr := label.NewManager(signer, st, dnsVerifier, domainVerifier)
 
@@ -135,25 +138,32 @@ func main() {
 		cancel()
 	})
 
-	cursor, err := st.GetCursor(ctx)
-	if err != nil {
-		slog.Error("get cursor", "err", err)
-		os.Exit(1)
+	var consumer *jetstream.Consumer
+	if cfg.JetstreamURL != "off" {
+		cursor, err := st.GetCursor(ctx)
+		if err != nil {
+			slog.Error("get cursor", "err", err)
+			os.Exit(1)
+		}
+		if cursor > 0 {
+			log.Printf("resuming from cursor %d", cursor)
+		}
+		handler := func(att jetstream.ReceivedAttestation) error {
+			return handleAttestation(ctx, st, mgr, att)
+		}
+		if network.fixture != nil {
+			handler = network.fixture.filterAttestations(ctx, handler)
+		}
+		consumer = jetstream.NewConsumer(cfg.JetstreamURL, network.jetstream, handler)
+		consumer.SetCursor(cursor)
 	}
-	if cursor > 0 {
-		log.Printf("resuming from cursor %d", cursor)
-	}
-
-	consumer := jetstream.NewConsumer(cfg.JetstreamURL, func(att jetstream.ReceivedAttestation) error {
-		return handleAttestation(ctx, st, mgr, att)
-	})
-	consumer.SetCursor(cursor)
 
 	srv := server.New(st, signer.DID())
 	boot := &bootstrapper{
-		client:     &http.Client{Timeout: 30 * time.Second},
-		pdsClient:  newPDSClient(30 * time.Second), // Reject private PDS destinations.
-		plcURL:     "https://plc.directory",
+		client:     network.plcClient,
+		pdsClient:  network.pdsClient,
+		plcURL:     network.plcURL,
+		fixture:    network.fixture,
 		adminToken: cfg.AdminToken,
 		store:      st,
 		onAtt: func(att jetstream.ReceivedAttestation) error {
@@ -238,7 +248,7 @@ func main() {
 	if cfg.PLCTombstoneCheckInterval > 0 {
 		tombstoneChecker := scheduler.NewTombstoneChecker(
 			mgr, st,
-			"https://plc.directory",
+			network.plcURL, network.plcClient,
 			cfg.PLCTombstoneCheckInterval,
 			cfg.PLCRequestDelay,
 		)
@@ -267,10 +277,13 @@ func main() {
 	// DID documents can name untrusted destinations, so use the guarded PDS
 	// client. A non-positive interval disables the checker.
 	if cfg.PDSRecheckInterval > 0 {
+		var resolveFixturePDS func(context.Context, string) (string, error)
+		if network.fixture != nil {
+			resolveFixturePDS = network.fixture.resolvePDS
+		}
 		pdsRecheck := scheduler.NewPDSRecordChecker(
 			mgr, st,
-			"https://plc.directory",
-			newPDSClient(30*time.Second),
+			network.plcURL, network.pdsClient, resolveFixturePDS,
 			cfg.PDSRecheckInterval,
 			cfg.PDSRecheckRequestDelay,
 		)
@@ -285,27 +298,27 @@ func main() {
 		log.Printf("pds-recheck: scheduler disabled (interval <= 0)")
 	}
 
-	// Start Jetstream consumer (blocks until context cancelled)
-	goSafe("labeler.jetstream", func() {
-		if err := consumer.Run(ctx); err != nil && ctx.Err() == nil {
-			log.Printf("jetstream: %v", err)
-		}
-	})
-
-	goSafe("labeler.cursor_save", func() {
-		ticker := time.NewTicker(10 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				if err := st.SetCursor(ctx, consumer.Cursor()); err != nil {
-					log.Printf("save cursor: %v", err)
+	if consumer != nil {
+		goSafe("labeler.jetstream", func() {
+			if err := consumer.Run(ctx); err != nil && ctx.Err() == nil {
+				log.Printf("jetstream: %v", err)
+			}
+		})
+		goSafe("labeler.cursor_save", func() {
+			ticker := time.NewTicker(10 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					if err := st.SetCursor(ctx, consumer.Cursor()); err != nil {
+						log.Printf("save cursor: %v", err)
+					}
 				}
 			}
-		}
-	})
+		})
+	}
 
 	<-ctx.Done()
 
@@ -316,8 +329,10 @@ func main() {
 	defer shutdownCancel()
 	httpServer.Shutdown(shutdownCtx)
 
-	if err := st.SetCursor(context.Background(), consumer.Cursor()); err != nil {
-		log.Printf("final cursor save: %v", err)
+	if consumer != nil {
+		if err := st.SetCursor(context.Background(), consumer.Cursor()); err != nil {
+			log.Printf("final cursor save: %v", err)
+		}
 	}
 
 	log.Println("shutdown complete")
@@ -326,6 +341,9 @@ func main() {
 func initState(configPath string) error {
 	cfg, err := config.Load(configPath)
 	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 		// Create default config if it doesn't exist
 		// Use filepath.Dir to put config next to the config file's directory
 		configDir := filepath.Dir(configPath)
@@ -372,10 +390,8 @@ func handleAttestation(ctx context.Context, st *store.Store, mgr *label.Manager,
 			log.Printf("jetstream: dropping invalid attestation did=%s validation_error_type=%T", loghash.ForLog(att.DID), err)
 			return nil
 		}
-		// Every create/update event makes the row pending and due now, including
-		// previously verified or backed-off rows. UpsertAttestation stores a zero
-		// NextCheckAt as an empty timestamp and updates it on conflict, so repeated
-		// events keep the row eligible for the next reconciliation pass.
+		// Every create or update makes the row due now. An unchanged enrollment
+		// keeps its verification until the check finishes.
 		storeAtt := &store.Attestation{
 			DID:           att.DID,
 			RKey:          att.RKey,
@@ -383,14 +399,14 @@ func handleAttestation(ctx context.Context, st *store.Store, mgr *label.Manager,
 			DKIMSelectors: att.DKIMSelectors,
 			RelayMember:   att.RelayMember,
 			CreatedAt:     time.Now().UTC(),
-			Status:        "pending",   // reset an existing verified/failed row
+			Status:        "pending",
 			NextCheckAt:   time.Time{}, // zero → '' → due now
 		}
 		if err := st.UpsertAttestation(ctx, storeAtt); err != nil {
-			// The insert trigger rejects revoked DIDs. Drop their events without
+			// Drop events for revoked DIDs and enrollments without
 			// recreating state or reporting a consumer failure.
-			if errors.Is(err, store.ErrDIDRevoked) {
-				log.Printf("jetstream: dropping attestation event for revoked did=%s domain=%s op=%s", loghash.ForLog(att.DID), att.Domain, att.Operation)
+			if errors.Is(err, store.ErrDIDRevoked) || errors.Is(err, store.ErrDomainRevoked) {
+				log.Printf("jetstream: dropping revoked attestation event did=%s domain=%s op=%s", loghash.ForLog(att.DID), att.Domain, att.Operation)
 				return nil
 			}
 			return err
@@ -399,13 +415,13 @@ func handleAttestation(ctx context.Context, st *store.Store, mgr *label.Manager,
 		// correctness backstop). A failed inline attempt leaves the row due
 		// for the next reconciler pass — the nudge above guarantees it.
 		_, _, err := mgr.ProcessAttestation(ctx, storeAtt)
+		if errors.Is(err, store.ErrAttestationChanged) {
+			return nil
+		}
 		return err
 
 	case "delete":
-		if err := st.DeleteAttestationByRKey(ctx, att.DID, att.RKey); err != nil {
-			return err
-		}
-		return mgr.ReconcileLabels(ctx, att.DID)
+		return mgr.RemoveAttestation(ctx, att.DID, att.RKey)
 	}
 	return nil
 }
@@ -432,7 +448,7 @@ func (r *plcHandleResolver) VerifyHandle(ctx context.Context, handle, did string
 }
 
 func (r *plcHandleResolver) ResolveHandle(ctx context.Context, did string) (string, error) {
-	url := "https://plc.directory/" + neturl.PathEscape(did)
+	url := publicPLCURL + "/" + neturl.PathEscape(did)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return "", err

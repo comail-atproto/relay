@@ -237,6 +237,29 @@ func TestMemberHealthNotifierDescribesEffectivePolicyApplyAndClear(t *testing.T)
 	}
 }
 
+func TestContentSprayPolicyNotificationDetails(t *testing.T) {
+	for _, tc := range []struct {
+		name, class, effect string
+		active, blocked     bool
+	}{
+		{"standard apply", relaystore.AccountClassStandard, "sending_blocked", true, true},
+		{"standard clear", relaystore.AccountClassStandard, "sending_restored", false, false},
+		{"other gate remains", relaystore.AccountClassStandard, "sending_still_blocked", false, true},
+		{"enterprise apply", relaystore.AccountClassEnterprise, "enterprise_exception_applied", true, false},
+		{"enterprise clear", relaystore.AccountClassEnterprise, "enterprise_exception_cleared", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reason, effect, remediation := policyNotificationDetails(relay.PolicyTransition{
+				Label: "content_spray_extreme", AccountClass: tc.class, Active: tc.active,
+				SendingBlocked: tc.blocked, PolicyStateKnown: true, PolicyEnforced: true,
+			})
+			if reason != "osprey_content_spray_extreme" || effect != tc.effect || remediation == "" {
+				t.Fatalf("details = %q, %q, %q; want content spray reason and %q", reason, effect, remediation, tc.effect)
+			}
+		})
+	}
+}
+
 func TestMemberHealthNotifierDoesNotClaimUnenforcedPolicyBlocksSending(t *testing.T) {
 	store := newDispatcherTestStore(t)
 	ctx := context.Background()

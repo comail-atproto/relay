@@ -4,6 +4,7 @@ package admin
 
 import (
 	"context"
+	"time"
 
 	"github.com/comail-atproto/comail-relay/pkg/relay"
 	"github.com/comail-atproto/comail-relay/pkg/relaystore"
@@ -22,14 +23,15 @@ type cachedSafetyPolicyProvider interface {
 // Console copy for reasons whose /member/status prose comes from an operator
 // note or an enforcer string that names internal Osprey labels.
 const (
-	consoleReasonAccountSuspended = "The account has been suspended and cannot submit email."
-	consoleReasonOspreySuspended  = "Comail's automated safety checks have paused sending for this account."
-	consoleReasonOspreySpray      = "Comail's automated safety checks have paused sending for this account after mail went to an unusual number of different recipient domains."
+	consoleReasonAccountSuspended   = "The account has been suspended and cannot submit email."
+	consoleReasonOspreySuspended    = "Comail's automated safety checks have paused sending for this account."
+	consoleReasonOspreySpray        = "Comail's automated safety checks have paused sending for this account after mail went to an unusual number of different recipient domains."
+	consoleReasonOspreyContentSpray = "Comail's automated safety checks have paused sending for this account after the same message went to an unusual number of recipients."
 )
 
 // MemberSendingSafety reports the effective account-level sending decision
 // for the builder console. It is the same decision
-// /member/status reports as "safety", with two differences:
+// /member/status reports as "safety", plus lifecycle and support metadata:
 //
 //   - The Osprey policy comes from the TTL-cached read SMTP uses at MAIL FROM
 //     when the provider offers one, because console pages load on every view
@@ -60,6 +62,8 @@ func (a *API) MemberSendingSafety(ctx context.Context, did string) *MemberSafety
 		status.Reason = consoleReasonOspreySuspended
 	case status.ReasonCode == "osprey_domain_spray_suspended" && !status.SendingAllowed:
 		status.Reason = consoleReasonOspreySpray
+	case status.ReasonCode == "osprey_content_spray_extreme" && !status.SendingAllowed:
+		status.Reason = consoleReasonOspreyContentSpray
 	}
 	return status
 }
@@ -68,7 +72,19 @@ func (a *API) MemberSendingSafety(ctx context.Context, did string) *MemberSafety
 // exceptions, in the order SMTP submission applies it. The returned policy
 // context is the relay-owned snapshot the decision used, or nil when it could
 // not be loaded.
-func (a *API) evaluateMemberSafety(ctx context.Context, did string, fetch safetyPolicyFetch) (*MemberSafetyStatus, *relaystore.MemberPolicyContext) {
+func (a *API) evaluateMemberSafety(ctx context.Context, did string, fetch safetyPolicyFetch) (status *MemberSafetyStatus, snapshot *relaystore.MemberPolicyContext) {
+	defer func() {
+		if status != nil {
+			status.Support = a.MemberSupport(ctx, did)
+			status.RecoveryMode = "none"
+			if status.State == "blocked" {
+				status.RecoveryMode = "operator_review"
+			}
+			if status.State == "unavailable" || status.State == "throttled" || status.ExpiresAt != "" {
+				status.RecoveryMode = "automatic_retry"
+			}
+		}
+	}()
 	if a.store == nil {
 		return &MemberSafetyStatus{
 			State: "unavailable", SendingAllowed: false, Temporary: true,
@@ -146,28 +162,79 @@ func (a *API) evaluateMemberSafety(ctx context.Context, did string, fetch safety
 	if multiplier == 0 {
 		multiplier = 1
 	}
-	status := &MemberSafetyStatus{
+	status = &MemberSafetyStatus{
 		State: "clear", SendingAllowed: true, Source: "osprey",
 		HourlyLimitMultiplier: multiplier, SkipWarming: policy.SkipWarming,
+	}
+	lifecycle := func(label string) {
+		if info, ok := policy.LabelDetails[label]; ok {
+			status.StartedAt = info.StartedAt
+			status.ExpiresAt = info.ExpiresAt
+		}
 	}
 	if relay.PolicyBlocksAccount(policy, policyContext.AccountClass) {
 		status.State = "blocked"
 		status.SendingAllowed = false
 		status.Reason = policy.SuspendReason
-		if policy.Suspended {
+		primary := "content_spray_extreme"
+		switch {
+		case policy.Suspended:
 			status.ReasonCode = "osprey_auto_suspended"
-		} else {
+			primary = "auto_suspended"
+		case policy.DomainSpraySuspended:
 			status.ReasonCode = "osprey_domain_spray_suspended"
+			primary = "domain_spray_suspended"
+		default:
+			status.ReasonCode = "osprey_content_spray_extreme"
+		}
+		if info, ok := policy.LabelDetails[primary]; ok {
+			status.StartedAt = info.StartedAt
+		}
+		var blockingLabels []string
+		if policy.Suspended {
+			blockingLabels = append(blockingLabels, "auto_suspended")
+		}
+		if policy.DomainSpraySuspended && policyContext.AccountClass != relaystore.AccountClassEnterprise {
+			blockingLabels = append(blockingLabels, "domain_spray_suspended")
+		}
+		if policy.ContentSpraySuspended && policyContext.AccountClass != relaystore.AccountClassEnterprise {
+			blockingLabels = append(blockingLabels, "content_spray_extreme")
+		}
+		allFinite := len(blockingLabels) > 0
+		var latestEnd time.Time
+		var latestExpiresAt string
+		for _, lbl := range blockingLabels {
+			info, ok := policy.LabelDetails[lbl]
+			if !ok || info.ExpiresAt == "" {
+				allFinite = false
+				break
+			}
+			end, err := time.Parse(time.RFC3339Nano, info.ExpiresAt)
+			if err != nil {
+				allFinite = false
+				break
+			}
+			if latestEnd.IsZero() || end.After(latestEnd) {
+				latestEnd = end
+				latestExpiresAt = info.ExpiresAt
+			}
+		}
+		if allFinite {
+			status.ExpiresAt = latestExpiresAt
 		}
 		return status, policyContext
 	}
 	if policy.DomainSpraySuspended && policyContext.AccountClass == relaystore.AccountClassEnterprise {
 		status.ReasonCode = "osprey_domain_spray_suspended"
 		status.Reason = "The domain-spray policy is active, but the enterprise exception keeps sending available."
+	} else if policy.ContentSpraySuspended && policyContext.AccountClass == relaystore.AccountClassEnterprise {
+		status.ReasonCode = "osprey_content_spray_extreme"
+		status.Reason = "The same-content policy is active, but the enterprise exception keeps sending available."
 	}
 	if multiplier < 1 {
 		status.State = "throttled"
 		status.ReasonCode = "osprey_burst_warming"
+		lifecycle("burst_warming")
 		status.Reason = "A temporary safety policy has reduced the effective hourly limit."
 	}
 	return status, policyContext

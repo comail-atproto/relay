@@ -81,8 +81,14 @@ func TestRollbackReaderFutureQueuePolicy(t *testing.T) {
 				t.Fatal(err)
 			}
 			if strings.HasPrefix(change, "purged") {
-				if n, err := s.PurgeOldMessages(t.Context(), now.Add(-30*24*time.Hour)); err != nil || n != 1 {
-					t.Fatalf("purge=%d err=%v", n, err)
+				// Retention keeps a message whose application delivery is
+				// still queued. Simulate the lost authorization context the
+				// rollback reader must dead-letter instead.
+				if n, err := s.PurgeOldMessages(t.Context(), now.Add(-30*24*time.Hour)); err != nil || n != 0 {
+					t.Fatalf("purge=%d err=%v, want queued application report preserved", n, err)
+				}
+				if _, err := db.Exec(`DELETE FROM application_bounce_reports WHERE message_row_id=?`, id); err != nil {
+					t.Fatal(err)
 				}
 			}
 			switch {
